@@ -206,8 +206,8 @@ def get_residual(cc, x, eris):
         engine._const = {}
         engine._cache = {}
     amps = {'t2': t2}
-    r1 = l1.pack(engine.evaluate('CCSD_R1', amps))
-    r2 = l2.pack(engine.evaluate('CCSD_R2', amps))
+    r1 = engine.evaluate('CCSD_R1', amps, l1)
+    r2 = engine.evaluate('CCSD_R2', amps, l2)
     return numpy.hstack((r1, r2))
 
 def get_diag(cc, eris):

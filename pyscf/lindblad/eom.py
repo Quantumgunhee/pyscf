@@ -278,8 +278,7 @@ class EOMEA(lib.StreamObject):
         amps = {n: l.unpack(v) for n, l, v in
                 zip(names, layouts, self._split(vector, spin))}
         tables = ('EOM_SIGMA1', 'EOM_SIGMA2', 'EOM_SIGMA3')
-        return numpy.hstack([l.pack(imds.evaluate(t, amps))
-                             for l, t in zip(layouts, tables)])
+        return numpy.hstack([imds.evaluate(t, amps, l) for l, t in zip(layouts, tables)])
 
     def get_diag(self, imds=None, spin=0):
         if imds is None: imds = self.make_imds()
