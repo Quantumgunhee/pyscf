@@ -99,5 +99,40 @@ class UnrestrictedValues(unittest.TestCase):
             ftcc.FTUCCSD(ham, 0.5, ftcc.TDThermalHF(ham, 0.5, path=lambda t: ham.h))
 
 
+class BatchedKernels(unittest.TestCase):
+    def test_batched_einsum_vs_numpy(self):
+        import itertools
+        from pyscf.ftcc._batch import einsum
+        rng = numpy.random.default_rng(3)
+        d = dict(a=3, b=4, c=5, d=2, i=3, j=4, k=2, l=5)
+        ng = 4
+        for sc in ['ab,bi->ai', 'kbcj,acik->abij', 'ai,bj->abij', 'jkab,bijk->ia', 'bkcj,ci,ak->abij',
+                   'abij,ijab->', 'ijab,ijcb->ac']:
+            ins, o = sc.split('->'); ins = ins.split(',')
+            for pattern in itertools.product([0, 1], repeat=len(ins)):
+                ops = [rng.standard_normal(((ng,) if p else ()) + tuple(d[c] for c in s)) for s, p in zip(ins, pattern)]
+                bo = ('Z' if any(pattern) else '') + o
+                ref = numpy.einsum(','.join(('Z' if p else '') + s for s, p in zip(ins, pattern)) + '->' + bo, *ops)
+                self.assertAlmostEqual(abs(einsum(sc, *ops) - ref).max(), 0, 12)
+                base = rng.standard_normal((ng,) + tuple(d[c] for c in o))
+                out = base.copy(); einsum(sc, *ops, out=out, alpha=-0.7)
+                self.assertAlmostEqual(abs(out - base + 0.7*ref).max(), 0, 12)
+
+    def test_grid_blocking_invariance(self):
+        from pyscf.ftcc.uccsd import FTUCCSD
+        ham = ftcc.hubbard_1d(4, 1.0, 2.0)
+        for make in (lambda mm: ftcc.FTGCCSD(ham, 0.5, ngrid=12, verbose=0, max_memory=mm),
+                     lambda mm: FTUCCSD(ham, 0.5, ngrid=12, verbose=0, max_memory=mm),
+                     lambda mm: ftcc.FTGCCSD(ham, 0.5, ftcc.TDThermalHF(ham, 0.5), ngrid=12, verbose=0,
+                                             max_memory=mm)):
+            res = []
+            for mm in (4000, 1e-9):                      # whole grid at once vs one node per block
+                c = make(mm); om = c.kernel(); g, G = c.rdm12()
+                res.append((om, g, G))
+            self.assertAlmostEqual(res[0][0], res[1][0], 12)
+            self.assertAlmostEqual(abs(res[0][1] - res[1][1]).max(), 0, 12)
+            self.assertAlmostEqual(abs(res[0][2] - res[1][2]).max(), 0, 12)
+
+
 if __name__ == "__main__":
     unittest.main()

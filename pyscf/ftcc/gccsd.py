@@ -22,6 +22,7 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.ftcc import quadrature, thermal
 from pyscf.ftcc import _gccsd_kernels as K
+from pyscf.ftcc._batch import einsum as BE
 einsum = lib.einsum
 
 OneE = namedtuple('OneE', ['oo', 'ov', 'vo', 'vv'])
@@ -79,7 +80,7 @@ class FTGCCSD(lib.StreamObject):
     default: thermal Hartree-Fock at temperature T (ThermalHF)."""
 
     def __init__(self, ham, T, ref=None, ngrid=40, quad='lin', singles=True, econv=1e-10, tconv=1e-8,
-                 max_iter=200, damp=0.0, verbose=logger.NOTE):
+                 max_iter=200, damp=0.0, verbose=logger.NOTE, max_memory=lib.param.MAX_MEMORY):
         if ref is None:
             from pyscf.ftcc.reference import ThermalHF
             ref = ThermalHF(ham, T)
@@ -88,6 +89,8 @@ class FTGCCSD(lib.StreamObject):
         self.ngrid, self.quad, self.singles = ngrid, quad, singles
         self.econv, self.tconv, self.max_iter, self.damp = econv, tconv, max_iter, damp
         self.verbose = verbose
+        self.max_memory = max_memory
+        self.block_nodes = 16
         self.stdout = None
         self.ti, self.g, self.G = quadrature.grid(ngrid, self.beta, quad)
         self.T1 = self.T2 = self.L1 = self.L2 = None
@@ -172,6 +175,23 @@ class FTGCCSD(lib.StreamObject):
         f = hI + einsum('pkqk,k->pq', VI, self.n)
         return scaled_integrals(f, VI, self.sfo, self.sfv)
 
+    def chunks(self):
+        """grid-node blocks over which the kernels run at once: at most block_nodes nodes (larger blocks leave
+        the cache without fewer flops) and within max_memory (MB)."""
+        m = self.ham.nso
+        per_node = 8.0*m**4*(12 if self.ref.static else 21)       # amplitude-sized intermediates (+ node integrals)
+        nb = int(max(1, min(self.ngrid, self.block_nodes, self.max_memory*1e6//per_node)))
+        return [slice(k, min(k + nb, self.ngrid)) for k in range(0, self.ngrid, nb)]
+
+    def integrals(self, sl):
+        """(F, I) for the grid block sl: shared blocks (static frame) or node-stacked blocks (moving frame)."""
+        if self.ref.static:
+            return self.F, self.I
+        nodes = [self.node_integrals(y) for y in range(sl.start, sl.stop)]
+        F = OneE(*[numpy.array(x) for x in zip(*[f for f, _ in nodes])])
+        I = TwoE(*[numpy.array(x) for x in zip(*[i for _, i in nodes])])
+        return F, I
+
     def setup(self):
         if self.ref.static:
             self._setup_static()
@@ -182,22 +202,24 @@ class FTGCCSD(lib.StreamObject):
     # ------------------------------------------------------------------ amplitudes
     def _energy(self, T1, T2):
         e = 0.0
-        for y in range(self.ngrid):
-            F, I = self.node_integrals(y)
-            t2 = 0.25*T2[y] + (0.5*einsum('ai,bj->abij', T1[y], T1[y]) if self.singles else 0.0)
-            ey = einsum('abij,ijab->', t2, I.oovv)
+        for sl in self.chunks():
+            F, I = self.integrals(sl)
+            t1, t2 = T1[sl], 0.25*T2[sl]
             if self.singles:
-                ey += einsum('ai,ia->', T1[y], F.ov)
-            e += self.g[y]*ey
+                t2 = t2 + 0.5*einsum('yai,ybj->yabij', t1, t1)
+            ey = BE('abij,ijab->', t2, I.oovv)
+            if self.singles:
+                ey = ey + BE('ai,ia->', t1, F.ov)
+            e += numpy.dot(self.g[sl], ey)
         return e/self.beta
 
     def _residual(self, T1, T2):
         ng = self.ngrid
         T1n = numpy.empty_like(T1); T2n = numpy.empty_like(T2)
-        for y in range(ng):
-            F, I = self.node_integrals(y)
-            T1n[y] = -F.vo; T2n[y] = -I.vvoo
-            K._Stanton(T1n[y], T2n[y], F, I, T1[y], T2[y], fac=-1.0)
+        for sl in self.chunks():
+            F, I = self.integrals(sl)
+            T1n[sl] = -F.vo; T2n[sl] = -I.vvoo
+            K._Stanton(T1n[sl], T2n[sl], F, I, T1[sl], T2[sl], fac=-1.0)
         T1n = quadrature.volterra(T1n, self.D1, self.ti, self.G)
         T2n = quadrature.volterra(T2n, self.D2, self.ti, self.G)
         if not self.singles:
@@ -240,11 +262,11 @@ class FTGCCSD(lib.StreamObject):
         L1i = quadrature.volterra_adj(L1, D1L, self.ti, self.g, self.G)
         L2i = quadrature.volterra_adj(L2, D2L, self.ti, self.g, self.G)
         L1n = numpy.zeros_like(L1); L2n = numpy.zeros_like(L2)
-        for y in range(ng):
-            F, I = self.node_integrals(y)
-            K._Lambda_opt(L1n[y], L2n[y], F, I, L1i[y], L2i[y], self.T1[y], self.T2[y], fac=-1.0)
-            L1n[y] -= F.ov; L2n[y] -= I.oovv
-            K._LS_TS(L1n[y], I, self.T1[y], fac=-1.0)
+        for sl in self.chunks():
+            F, I = self.integrals(sl)
+            K._Lambda_opt(L1n[sl], L2n[sl], F, I, L1i[sl], L2i[sl], self.T1[sl], self.T2[sl], fac=-1.0)
+            L1n[sl] -= F.ov; L2n[sl] -= I.oovv
+            K._LS_TS(L1n[sl], I, self.T1[sl], fac=-1.0)
         if not self.singles:
             L1n[:] = 0.0
         return L1n, L2n
@@ -254,10 +276,10 @@ class FTGCCSD(lib.StreamObject):
             self.kernel()
         ng, beta = self.ngrid, self.beta
         L1 = numpy.zeros((ng,) + self.T1.shape[1:][::-1]); L2 = numpy.zeros((ng,) + self.T2.shape[1:])
-        for y in range(ng):
-            F, I = self.node_integrals(y)
-            L1[y] = F.ov/beta; L2[y] = I.oovv/beta
-            K._LS_TS(L1[y], I, self.T1[y], fac=1.0/beta)
+        for sl in self.chunks():
+            F, I = self.integrals(sl)
+            L1[sl] = F.ov/beta; L2[sl] = I.oovv/beta
+            K._LS_TS(L1[sl], I, self.T1[sl], fac=1.0/beta)
         for it in range(self.max_iter):
             L1n, L2n = self._lambda_update(L1, L2)
             r = (numpy.linalg.norm(L1n - L1) + numpy.linalg.norm(L2n - L2))/(numpy.linalg.norm(L2) + 0.1)
@@ -289,26 +311,24 @@ class FTGCCSD(lib.StreamObject):
         names2 = ['ccsd_2rdm_cdab_opt', 'ccsd_2rdm_ciab_opt', 'ccsd_2rdm_bcai_opt', None, 'ccsd_2rdm_bjai_opt',
                   'ccsd_2rdm_abij_opt', 'ccsd_2rdm_jkai_opt', 'ccsd_2rdm_kaij_opt', 'ccsd_2rdm_klij_opt']
 
-        def node_n1(y):
-            pia = L1n[y]
-            pba = K.ccsd_1rdm_ba_opt(T1[y], T2[y], L1n[y], L2n[y])
-            pji = K.ccsd_1rdm_ji_opt(T1[y], T2[y], L1n[y], L2n[y])
-            pai = K.ccsd_1rdm_ai_opt(T1[y], T2[y], L1n[y], L2n[y])
-            return (einsum('ia,i,a->ia', pia, sfo, sfv) + einsum('ba,b,a->ba', pba, sfv, sfv)
-                    + einsum('ji,j,i->ji', pji, sfo, sfo) + einsum('ai,a,i->ai', pai, sfv, sfo))
+        def block_n1(sl):
+            a = (T1[sl], T2[sl], L1n[sl], L2n[sl])
+            pia, pba = L1n[sl], K.ccsd_1rdm_ba_opt(*a)
+            pji, pai = K.ccsd_1rdm_ji_opt(*a), K.ccsd_1rdm_ai_opt(*a)
+            return (einsum('yia,i,a->yia', pia, sfo, sfv) + einsum('yba,b,a->yba', pba, sfv, sfv)
+                    + einsum('yji,j,i->yji', pji, sfo, sfo) + einsum('yai,a,i->yai', pai, sfv, sfo))
 
-        def node_P2(y):
-            P = []
-            for k, nm in enumerate(names2):
-                P.append(L2n[y] if nm is None else getattr(K, nm)(T1[y], T2[y], L1n[y], L2n[y]))
-            return P
+        def block_P2(sl):
+            a = (T1[sl], T2[sl], L1n[sl], L2n[sl])
+            return [L2n[sl] if nm is None else getattr(K, nm)(*a) for nm in names2]
         N = numpy.diag(self.n)
+        wsum = lambda w, X: numpy.tensordot(w, X, axes=1)
         if self.ref.static:
-            n1 = sum(self.g[y]*node_n1(y) for y in range(ng))/beta
-            P2 = None
-            for y in range(ng):
-                Py = node_P2(y)
-                P2 = [self.g[y]*x for x in Py] if P2 is None else [a + self.g[y]*x for a, x in zip(P2, Py)]
+            n1, P2 = 0.0, None
+            for sl in self.chunks():
+                n1 = n1 + wsum(self.g[sl], block_n1(sl))/beta
+                Pb = [wsum(self.g[sl], x) for x in block_P2(sl)]
+                P2 = Pb if P2 is None else [a + b for a, b in zip(P2, Pb)]
             n2 = n2rdm_from_response(beta, sfo, sfv, P2)
             gam = N + n1
             G2 = n2 + wedge(N, N) + wedge(N, n1) + wedge(n1, N)
@@ -318,18 +338,20 @@ class FTGCCSD(lib.StreamObject):
         else:
             m = self.ham.nso
             gam = numpy.zeros((m, m)); G2 = numpy.zeros((m,)*4)
-            for y in range(ng):
-                n1y = node_n1(y)/beta*self.g[y]
-                n2y = n2rdm_from_response(beta, sfo, sfv, [self.g[y]*x for x in node_P2(y)])
-                gy = N*self.g[y]/beta + n1y
-                G2y = n2y + wedge(N, N)*self.g[y]/beta + wedge(N, n1y) + wedge(n1y, N)
-                # kelvin's response densities are in the transposed convention (P_ba = dL/dF_ab); the static
-                # (orthogonal) frame hides this through the final symmetrization, the moving frame does not.
-                gy, G2y = gy.T, G2y.transpose(2, 3, 0, 1)
-                # node frame -> original basis: d/dh_orig = B^-T (d/dh_node) B^T
-                Bt, Bit = self.B[y], self.Bi[y].T
-                gam += Bit @ gy @ Bt.T
-                G2 += einsum('ip,jq,pqrs,kr,ls->ijkl', Bit, Bit, G2y, Bt, Bt)
+            for sl in self.chunks():
+                n1b, P2b = block_n1(sl), block_P2(sl)
+                for k, y in enumerate(range(sl.start, sl.stop)):
+                    n1y = n1b[k]/beta*self.g[y]
+                    n2y = n2rdm_from_response(beta, sfo, sfv, [self.g[y]*x[k] for x in P2b])
+                    gy = N*self.g[y]/beta + n1y
+                    G2y = n2y + wedge(N, N)*self.g[y]/beta + wedge(N, n1y) + wedge(n1y, N)
+                    # kelvin's response densities are in the transposed convention (P_ba = dL/dF_ab); the static
+                    # (orthogonal) frame hides this through the final symmetrization, the moving frame does not.
+                    gy, G2y = gy.T, G2y.transpose(2, 3, 0, 1)
+                    # node frame -> original basis: d/dh_orig = B^-T (d/dh_node) B^T
+                    Bt, Bit = self.B[y], self.Bi[y].T
+                    gam += Bit @ gy @ Bt.T
+                    G2 += einsum('ip,jq,pqrs,kr,ls->ijkl', Bit, Bit, G2y, Bt, Bt)
         gam = 0.5*(gam + gam.T)
         G2 = 0.5*(G2 + G2.transpose(2, 3, 0, 1))
         return gam, G2

@@ -86,7 +86,7 @@ class FTUCCSD(lib.StreamObject):
     ref: static reference with S_z-conserving F0 (default: thermal Hartree-Fock)."""
 
     def __init__(self, ham, T, ref=None, ngrid=40, quad='lin', econv=1e-10, tconv=1e-8, max_iter=200, damp=0.0,
-                 verbose=1):
+                 verbose=1, max_memory=lib.param.MAX_MEMORY):
         if ref is None:
             from pyscf.ftcc.reference import ThermalHF
             ref = ThermalHF(ham, T)
@@ -100,6 +100,8 @@ class FTUCCSD(lib.StreamObject):
         self.ngrid, self.quad = ngrid, quad
         self.econv, self.tconv, self.max_iter, self.damp = econv, tconv, max_iter, damp
         self.verbose = verbose
+        self.max_memory = max_memory
+        self.block_nodes = 16
         self.ti, self.g, self.G = quadrature.grid(ngrid, self.beta, quad)
         self.T1 = self.T2 = self.L1 = self.L2 = None
 
@@ -146,12 +148,20 @@ class FTUCCSD(lib.StreamObject):
              + einsum('abij,ijab->', t2bb, self.Ib.oovv))
         return e/beta
 
+    def chunks(self):
+        """grid-node blocks over which the kernels run at once: at most block_nodes nodes (larger blocks leave
+        the cache without fewer flops) and within max_memory (MB)."""
+        L = self.ham.nspatial
+        per_node = 8.0*L**4*36                                     # amplitude-sized intermediates, all spin blocks
+        nb = int(max(1, min(self.ngrid, self.block_nodes, self.max_memory*1e6//per_node)))
+        return [slice(k, min(k + nb, self.ngrid)) for k in range(0, self.ngrid, nb)]
+
     def _residual(self, T1, T2):
         ng = self.ngrid
         T1a, T1b = T1; T2aa, T2ab, T2bb = T2
         n1a, n1b = numpy.empty_like(T1a), numpy.empty_like(T1b)
         n2aa, n2ab, n2bb = numpy.empty_like(T2aa), numpy.empty_like(T2ab), numpy.empty_like(T2bb)
-        for y in range(ng):
+        for y in self.chunks():
             n1a[y] = -self.Fa.vo; n1b[y] = -self.Fb.vo
             n2aa[y] = -self.Ia.vvoo; n2ab[y] = -self.Iab.vvoo; n2bb[y] = -self.Ib.vvoo
             K._u_Stanton(n1a[y], n1b[y], n2aa[y], n2ab[y], n2bb[y], self.Fa, self.Fb, self.Ia, self.Ib, self.Iab,
@@ -204,7 +214,7 @@ class FTUCCSD(lib.StreamObject):
         (L1ai, L1bi), (L2aai, L2abi, L2bbi) = self._lam_int(L1, L2)
         T1a, T1b = self.T1; T2aa, T2ab, T2bb = self.T2
         n = [numpy.zeros_like(x) for x in L1 + L2]
-        for y in range(ng):
+        for y in self.chunks():
             K._uccsd_Lambda_opt(n[0][y], n[1][y], n[2][y], n[3][y], n[4][y], self.Fa, self.Fb, self.Ia, self.Ib,
                                 self.Iab, (L1ai[y], L1bi[y]), (L2aai[y], L2abi[y], L2bbi[y]),
                                 (T1a[y], T1b[y]), (T2aa[y], T2ab[y], T2bb[y]), fac=-1.0)
@@ -220,7 +230,7 @@ class FTUCCSD(lib.StreamObject):
         T1a, T1b = self.T1
         L1 = [numpy.zeros((ng,) + T1a.shape[1:][::-1]), numpy.zeros((ng,) + T1b.shape[1:][::-1])]
         L2 = [numpy.zeros_like(x) for x in self.T2]
-        for y in range(ng):
+        for y in self.chunks():
             L1[0][y] = self.Fa.ov/beta; L1[1][y] = self.Fb.ov/beta
             L2[0][y] = self.Ia.oovv/beta; L2[1][y] = self.Iab.oovv/beta; L2[2][y] = self.Ib.oovv/beta
             K._u_LS_TS(L1[0][y], L1[1][y], self.Ia, self.Ib, self.Iab, T1a[y], T1b[y], fac=1.0/beta)
@@ -246,13 +256,15 @@ class FTUCCSD(lib.StreamObject):
         (L1a, L1b), (L2aa, L2ab, L2bb) = self._lam_int(self.L1, self.L2)
         T1a, T1b = self.T1; T2aa, T2ab, T2bb = self.T2
         args = lambda y: (T1a[y], T1b[y], T2aa[y], T2ab[y], T2bb[y], L1a[y], L1b[y], L2aa[y], L2ab[y], L2bb[y])
+        chunks = self.chunks()
+        wsum = lambda fn, s: sum(numpy.tensordot(g[y], fn(*args(y))[s], axes=1) for y in chunks)
         soa, sob = self.so; sva, svb = self.sv
         n1 = []
         for s, (so, sv, Ln) in enumerate(((soa, sva, L1a), (sob, svb, L1b))):
             pia = einsum('sia,s->ia', Ln, g)
-            pba = sum(g[y]*K.uccsd_1rdm_ba(*args(y))[s] for y in range(ng))
-            pji = sum(g[y]*K.uccsd_1rdm_ji(*args(y))[s] for y in range(ng))
-            pai = sum(g[y]*K.uccsd_1rdm_ai(*args(y))[s] for y in range(ng))
+            pba = wsum(K.uccsd_1rdm_ba, s)
+            pji = wsum(K.uccsd_1rdm_ji, s)
+            pai = wsum(K.uccsd_1rdm_ai, s)
             n1.append((einsum('ia,i,a->ia', pia, so, sv) + einsum('ba,b,a->ba', pba, sv, sv)
                        + einsum('ji,j,i->ji', pji, so, so) + einsum('ai,a,i->ai', pai, sv, so))/beta)
         names = ['uccsd_2rdm_cdab', 'uccsd_2rdm_ciab', 'uccsd_2rdm_bcai', None, 'uccsd_2rdm_bjai',
@@ -264,9 +276,9 @@ class FTUCCSD(lib.StreamObject):
                            einsum('sijab,s->ijab', L2ab, g)))
                 continue
             acc = None
-            for y in range(ng):
-                blk = getattr(K, nm)(*args(y))
-                acc = [g[y]*x for x in blk] if acc is None else [a + g[y]*x for a, x in zip(acc, blk)]
+            for y in chunks:
+                blk = [numpy.tensordot(g[y], x, axes=1) for x in getattr(K, nm)(*args(y))]
+                acc = blk if acc is None else [a + x for a, x in zip(acc, blk)]
             P2.append(tuple(acc))
         n2aa, n2bb, n2ab = u_n2rdm(beta, soa, sva, sob, svb, P2)
         Na, Nb = numpy.diag(self.na), numpy.diag(self.nb)
