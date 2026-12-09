@@ -28,6 +28,8 @@ try:
     _lib = lib.load_library('libftcc')
     _lib.FTCCbatch_dgemm.restype = None
     _lib.FTCCpermute_add.restype = None
+    _lib.FTCCpair_pack.restype = None
+    _lib.FTCCpair_unpack_add.restype = None
 except (OSError, AttributeError):          # pragma: no cover - numpy fallback
     _lib = None
 
@@ -156,7 +158,7 @@ def einsum(script, *ops, out=None, alpha=1.0):
     key = (','.join(subs) + '->' + sres, tuple(X.shape for X in ops))
     path = _path_cache.get(key)
     if path is None:
-        path = numpy.einsum_path(key[0], *ops, optimize='greedy')[0][1:]
+        path = numpy.einsum_path(key[0], *ops, optimize='optimal')[0][1:]
         _path_cache[key] = path
     subs, ops = list(subs), list(ops)
     for step in path:
@@ -166,6 +168,8 @@ def einsum(script, *ops, out=None, alpha=1.0):
         sB, B = subs.pop(j), ops.pop(j)
         rest = set(sres).union(*subs)
         sC = ''.join(dict.fromkeys(c for c in sB + sA if c in rest))
+        if _BATCH in sC:                               # keep the grid axis leading (batched GEMM)
+            sC = _BATCH + sC.replace(_BATCH, '')
         subs.append(sC)
         ops.append(_pair(sB, B, sA, A, sC))
     (s,), (X,) = subs, ops
@@ -185,3 +189,97 @@ def like(X, ref):
     if ref.ndim == X.ndim + 1:
         return numpy.array(numpy.broadcast_to(X, (ref.shape[0],) + X.shape))
     return numpy.array(X, dtype=numpy.result_type(X, ref))
+
+
+# ---------------------------------------------------------------------------------------------------- pair packing
+# A four-index tensor X[p,q,r,s] (optionally with a leading grid axis) that is invariant under the simultaneous swap
+# (p<->q, r<->s) -- e.g. <pq|rs>, T2(ab)[a,b,i,j], L2(ab), tau = T2 + t t -- is block diagonal in the symmetric /
+# antisymmetric pair bases  (e_pq + e_qp)/sqrt2, e_pp  and  (e_pq - e_qp)/sqrt2  (p < q). A ladder product
+# sum_rs A[p,q,r,s] B[r,s,t,u] of two such tensors is then two GEMMs of dimension m(m+1)/2 and m(m-1)/2: 1/4 of
+# the m^6 flops. pack/unpack cost O(m^4).
+_pair_idx = {}
+_S2 = numpy.sqrt(0.5)
+
+
+def _pidx(m):
+    if m not in _pair_idx:
+        iu = numpy.triu_indices(m, 1)
+        _pair_idx[m] = (numpy.arange(m), iu[0], iu[1])
+    return _pair_idx[m]
+
+
+def pack(X):
+    """(X++, X--) of a pair-symmetric tensor X[..., p, q, r, s] (FTCCpair_pack)."""
+    m = X.shape[-1]
+    lead = X.shape[:-4]
+    if _lib is None:
+        return _pack_np(X)
+    Xc = numpy.ascontiguousarray(X, dtype=numpy.float64)
+    nb = int(numpy.prod(lead)) if lead else 1
+    npl, nmi = m*(m + 1)//2, m*(m - 1)//2
+    pp = numpy.empty(lead + (npl, npl)); mm = numpy.empty(lead + (nmi, nmi))
+    _lib.FTCCpair_pack(_ptr(pp), _ptr(mm), _ptr(Xc), ctypes.c_int(nb), ctypes.c_int(m))
+    return pp, mm
+
+
+def unpack(P, out=None, alpha=1.0):
+    """inverse of pack; with out: out += alpha*X (FTCCpair_unpack_add)."""
+    pp, mm = P
+    m = int(round((numpy.sqrt(8*pp.shape[-1] + 1) - 1)/2))
+    lead = pp.shape[:-2]
+    if _lib is None:
+        return _unpack_np(P, out, alpha)
+    if out is None:
+        out, alpha_ = numpy.zeros(lead + (m,)*4), alpha
+    else:
+        alpha_ = alpha
+    if not out.flags.c_contiguous or out.shape != lead + (m,)*4:
+        X = unpack(P)
+        permute_add(out, numpy.broadcast_to(X, out.shape), alpha, 1.0)
+        return out
+    nb = int(numpy.prod(lead)) if lead else 1
+    pp = numpy.ascontiguousarray(pp); mm = numpy.ascontiguousarray(mm)
+    _lib.FTCCpair_unpack_add(_ptr(out), _ptr(pp), _ptr(mm), ctypes.c_int(nb), ctypes.c_int(m), _dbl(alpha_))
+    return out
+
+
+def _pack_np(X):
+    """(X++, X--) of a pair-symmetric tensor X[..., p, q, r, s]."""
+    m = X.shape[-1]
+    d, i, j = _pidx(m)
+    Xp = numpy.concatenate([X[..., d, d, :, :], (X[..., i, j, :, :] + X[..., j, i, :, :])*_S2], axis=-3)
+    Xm = (X[..., i, j, :, :] - X[..., j, i, :, :])*_S2
+    pp = numpy.concatenate([Xp[..., d, d], (Xp[..., i, j] + Xp[..., j, i])*_S2], axis=-1)
+    mm = (Xm[..., i, j] - Xm[..., j, i])*_S2
+    return pp, mm
+
+
+def _unpack_np(P, out=None, alpha=1.0):
+    """inverse of pack; with out: out += alpha*X."""
+    pp, mm = P
+    m = int(round((numpy.sqrt(8*pp.shape[-1] + 1) - 1)/2))
+    d, i, j = _pidx(m)
+    lead = pp.shape[:-2]
+    Yp = numpy.empty(lead + (pp.shape[-2], m, m))
+    Yp[..., d, d] = pp[..., :m]
+    Yp[..., i, j] = Yp[..., j, i] = pp[..., m:]*_S2
+    Ym = numpy.zeros(lead + (mm.shape[-2], m, m))
+    Ym[..., i, j] = mm*_S2
+    Ym[..., j, i] = -Ym[..., i, j]
+    X = numpy.empty(lead + (m, m, m, m))
+    X[..., d, d, :, :] = Yp[..., :m, :, :]
+    X[..., i, j, :, :] = (Yp[..., m:, :, :] + Ym)*_S2
+    X[..., j, i, :, :] = (Yp[..., m:, :, :] - Ym)*_S2
+    if out is None:
+        return X if alpha == 1 else alpha*X
+    permute_add(out, X, alpha, 1.0)
+    return out
+
+
+def pmm(A, B, out=None, alpha=1.0):
+    """packed ladder product sum_rs A[p,q,r,s] B[r,s,t,u]; with out (packed): out += alpha*AB."""
+    if out is None:
+        return einsum('PQ,QS->PS', A[0], B[0]), einsum('PQ,QS->PS', A[1], B[1])
+    einsum('PQ,QS->PS', A[0], B[0], out=out[0], alpha=alpha)
+    einsum('PQ,QS->PS', A[1], B[1], out=out[1], alpha=alpha)
+    return out

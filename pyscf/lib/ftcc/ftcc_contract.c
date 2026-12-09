@@ -143,3 +143,85 @@ void FTCCpermute_add(double *out, const double *in, const int *shape, const long
                 }
         }
 }
+
+/* Pair packing of X[b, p, q, r, s] (b < nb, all indices < m), invariant under (p<->q, r<->s):
+ *   symmetric pair basis P+ : (p,p) -> p;  (p<q) -> m + tri(p,q), vector (e_pq + e_qp)/sqrt2
+ *   antisymmetric basis  P- : (p<q) -> tri(p,q),                   vector (e_pq - e_qp)/sqrt2
+ * with tri(p,q) the row-major index of p<q in the strict upper triangle. pp[b] = U+^T X U+, mm[b] = U-^T X U-. */
+static inline size_t tri(int p, int q, int m)
+{
+        return (size_t)p*m - (size_t)p*(p + 1)/2 + (q - p - 1);
+}
+
+void FTCCpair_pack(double *pp, double *mm, const double *X, int nb, int m)
+{
+        const size_t m2 = (size_t)m*m, m4 = m2*m2;
+        const size_t np = (size_t)m*(m + 1)/2, nm = (size_t)m*(m - 1)/2;
+        const double h = 0.5, s = 0.70710678118654752440;
+#pragma omp parallel for schedule(static) collapse(2)
+        for (int b = 0; b < nb; b++) {
+        for (int p = 0; p < m; p++) {
+                const double *x = X + b*m4;
+                double *ppb = pp + b*np*np, *mmb = mm + b*nm*nm;
+                for (int q = p; q < m; q++) {
+                        const double *xpq = x + ((size_t)p*m + q)*m2, *xqp = x + ((size_t)q*m + p)*m2;
+                        const size_t Pp = (p == q) ? p : m + tri(p, q, m);
+                        for (int r = 0; r < m; r++) {
+                                for (int t = r; t < m; t++) {
+                                        const size_t Sp = (r == t) ? r : m + tri(r, t, m);
+                                        const size_t rt = (size_t)r*m + t, tr_ = (size_t)t*m + r;
+                                        double v;
+                                        if (p == q && r == t) {
+                                                v = xpq[rt];
+                                        } else if (p == q) {
+                                                v = s*(xpq[rt] + xpq[tr_]);
+                                        } else if (r == t) {
+                                                v = s*(xpq[rt] + xqp[rt]);
+                                        } else {
+                                                v = h*(xpq[rt] + xpq[tr_] + xqp[rt] + xqp[tr_]);
+                                                mmb[tri(p, q, m)*nm + tri(r, t, m)] =
+                                                        h*(xpq[rt] - xpq[tr_] - xqp[rt] + xqp[tr_]);
+                                        }
+                                        ppb[Pp*np + Sp] = v;
+                                }
+                        }
+                }
+        }
+        }
+}
+
+/* out[b, p, q, r, s] += alpha (U+ pp U+^T + U- mm U-^T)[pq, rs] */
+void FTCCpair_unpack_add(double *out, const double *pp, const double *mm, int nb, int m, double alpha)
+{
+        const size_t m2 = (size_t)m*m, m4 = m2*m2;
+        const size_t np = (size_t)m*(m + 1)/2, nm = (size_t)m*(m - 1)/2;
+        const double s = 0.70710678118654752440;
+#pragma omp parallel for schedule(static) collapse(3)
+        for (int b = 0; b < nb; b++) {
+        for (int p = 0; p < m; p++) {
+        for (int q = 0; q < m; q++) {
+                const double *ppb = pp + b*np*np, *mmb = mm + b*nm*nm;
+                double *o = out + b*m4 + ((size_t)p*m + q)*m2;
+                const size_t Pp = (p == q) ? p : m + tri(p < q ? p : q, p < q ? q : p, m);
+                const double wp = (p == q) ? 1.0 : s;
+                const double wm = (p == q) ? 0.0 : (p < q ? s : -s);
+                const size_t Pm = (p == q) ? 0 : tri(p < q ? p : q, p < q ? q : p, m);
+                const double *rowp = ppb + Pp*np, *rowm = mmb + Pm*nm;
+                for (int r = 0; r < m; r++) {
+                        for (int t = 0; t < m; t++) {
+                                double v;
+                                if (r == t) {
+                                        v = wp*rowp[r];
+                                } else {
+                                        const int lo = r < t ? r : t, hi = r < t ? t : r;
+                                        const size_t k = tri(lo, hi, m);
+                                        v = wp*s*rowp[m + k];
+                                        if (wm != 0) v += wm*(r < t ? s : -s)*rowm[k];
+                                }
+                                o[(size_t)r*m + t] += alpha*v;
+                        }
+                }
+        }
+        }
+        }
+}

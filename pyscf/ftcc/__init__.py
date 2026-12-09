@@ -10,9 +10,11 @@ Modules
   gccsd         FT-CCSD (general spin orbitals): amplitudes, Lambda, Lambda-based 1-/2-RDMs; static and
                 time-dependent references
   uccsd         FT-CCSD with alpha/beta blocks (static S_z-conserving references), for larger systems
+  rccsd         spin-adapted FT-CCSD for spin-unpolarized problems (T1a, T2ab only; pair-packed ladders)
   greens        real-frequency Green's functions (projection-based with Lanczos; EOM-based)
 """
 from pyscf.ftcc.hamiltonian import FTHamiltonian, hubbard_1d, anderson_impurity
 from pyscf.ftcc.reference import OneBodyReference, ThermalHF, TDThermalHF
 from pyscf.ftcc.gccsd import FTGCCSD
 from pyscf.ftcc.uccsd import FTUCCSD
+from pyscf.ftcc.rccsd import FTRCCSD

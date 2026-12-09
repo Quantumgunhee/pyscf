@@ -134,5 +134,38 @@ class BatchedKernels(unittest.TestCase):
             self.assertAlmostEqual(abs(res[0][2] - res[1][2]).max(), 0, 12)
 
 
+class RestrictedValues(unittest.TestCase):
+    def test_rccsd_equals_uccsd(self):
+        from pyscf.ftcc.uccsd import FTUCCSD
+        ham = ftcc.hubbard_1d(4, 1.0, 2.0)
+        u = FTUCCSD(ham, 0.5, ngrid=12, verbose=0); u.kernel(); gu, Gu = u.rdm12()
+        r = ftcc.FTRCCSD(ham, 0.5, ngrid=12, verbose=0); r.kernel(); gr, Gr = r.rdm12()
+        self.assertAlmostEqual(r.omega, u.omega, 10)
+        self.assertAlmostEqual(abs(r.T2[0] - u.T2[1]).max(), 0, 9)
+        self.assertAlmostEqual(abs(r.L2[0] - u.L2[1]).max(), 0, 9)
+        self.assertAlmostEqual(abs(gr - gu).max(), 0, 9)
+        self.assertAlmostEqual(abs(Gr - Gu).max(), 0, 9)
+
+    def test_pair_packed_ladder(self):
+        from pyscf.ftcc._batch import pack, unpack, pmm
+        rng = numpy.random.default_rng(0)
+        sym = lambda X: X + X.swapaxes(-4, -3).swapaxes(-2, -1)
+        for m in (1, 2, 5):
+            A = sym(rng.standard_normal((3, m, m, m, m))); B = sym(rng.standard_normal((m, m, m, m)))
+            self.assertAlmostEqual(abs(unpack(pack(A)) - A).max(), 0, 12)
+            ref = numpy.einsum('zpqrs,rstu->zpqtu', A, B)
+            O = rng.standard_normal(A.shape); O2 = O.copy()
+            unpack(pmm(pack(A), pack(B)), out=O2, alpha=-0.3)
+            self.assertAlmostEqual(abs(O2 - O + 0.3*ref).max(), 0, 12)
+
+    def test_rccsd_rejects_spin_polarized(self):
+        ham = ftcc.hubbard_1d(4, 1.0, 2.0)
+        L = ham.nspatial
+        F0 = ham.fock(0.5*numpy.eye(2*L))
+        F0[:L, :L] += 0.1*numpy.diag(numpy.arange(L))          # alpha and beta references differ
+        with self.assertRaises(ValueError):
+            ftcc.FTRCCSD(ham, 0.5, ftcc.OneBodyReference(F0), ngrid=6, verbose=0).kernel()
+
+
 if __name__ == "__main__":
     unittest.main()

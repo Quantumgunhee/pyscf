@@ -84,6 +84,7 @@ def u_n2rdm(beta, sfoa, sfva, sfob, sfvb, P2):
 class FTUCCSD(lib.StreamObject):
     """Unrestricted FT-CCSD. ham: FTHamiltonian (S_z conserving, alpha block then beta block);
     ref: static reference with S_z-conserving F0 (default: thermal Hartree-Fock)."""
+    _label = "FT-UCCSD"
 
     def __init__(self, ham, T, ref=None, ngrid=40, quad='lin', econv=1e-10, tconv=1e-8, max_iter=200, damp=0.0,
                  verbose=1, max_memory=lib.param.MAX_MEMORY):
@@ -169,6 +170,10 @@ class FTUCCSD(lib.StreamObject):
         v = lambda R, D: quadrature.volterra(R, D, self.ti, self.G)
         return (v(n1a, self.D1a), v(n1b, self.D1b)), (v(n2aa, self.D2aa), v(n2ab, self.D2ab), v(n2bb, self.D2bb))
 
+    def _zero_amplitudes(self):
+        ng, L = self.ngrid, self.ham.nspatial
+        return (numpy.zeros((ng, L, L)),)*2, (numpy.zeros((ng, L, L, L, L)),)*3
+
     @staticmethod
     def _norm(x):
         return numpy.sqrt(sum(numpy.linalg.norm(a)**2 for a in x))
@@ -176,9 +181,7 @@ class FTUCCSD(lib.StreamObject):
     def kernel(self):
         t0 = time.time()
         self.setup()
-        ng, L = self.ngrid, self.ham.nspatial
-        z1 = (numpy.zeros((ng, L, L)),)*2
-        z2 = (numpy.zeros((ng, L, L, L, L)),)*3
+        z1, z2 = self._zero_amplitudes()
         T1, T2 = self._residual(z1, z2)
         Eold = self._energy(T1, T2)
         conv = False
@@ -189,7 +192,7 @@ class FTUCCSD(lib.StreamObject):
             T1 = tuple(d*a + (1 - d)*b for a, b in zip(T1, T1n)); T2 = tuple(d*a + (1 - d)*b for a, b in zip(T2, T2n))
             E = self._energy(T1, T2)
             if not numpy.isfinite(E) or not numpy.isfinite(r):
-                raise RuntimeError(f"FT-UCCSD diverged at iteration {it + 1}")
+                raise RuntimeError(f"{self._label} diverged at iteration {it + 1}")
             if abs(E - Eold) < self.econv and r < self.tconv:
                 conv = True
                 break
@@ -198,7 +201,7 @@ class FTUCCSD(lib.StreamObject):
         self.omega = self.omega0 + self.omega1 + E
         self.converged = conv
         if self.verbose:
-            print(f"FT-UCCSD: Omega = {self.omega:.12f} (Omega0 {self.omega0:.8f}, Omega1 {self.omega1:.8f},"
+            print(f"{self._label}: Omega = {self.omega:.12f} (Omega0 {self.omega0:.8f}, Omega1 {self.omega1:.8f},"
                   f" Omega_cc {E:.8f}); {it + 1} iterations, converged={conv} ({time.time() - t0:.1f} s)", flush=True)
         return self.omega
 
@@ -223,9 +226,7 @@ class FTUCCSD(lib.StreamObject):
             K._u_LS_TS(n[0][y], n[1][y], self.Ia, self.Ib, self.Iab, T1a[y], T1b[y], fac=-1.0)
         return tuple(n[:2]), tuple(n[2:])
 
-    def solve_lambda(self):
-        if self.T2 is None:
-            self.kernel()
+    def _lambda_init(self):
         ng, beta = self.ngrid, self.beta
         T1a, T1b = self.T1
         L1 = [numpy.zeros((ng,) + T1a.shape[1:][::-1]), numpy.zeros((ng,) + T1b.shape[1:][::-1])]
@@ -234,14 +235,19 @@ class FTUCCSD(lib.StreamObject):
             L1[0][y] = self.Fa.ov/beta; L1[1][y] = self.Fb.ov/beta
             L2[0][y] = self.Ia.oovv/beta; L2[1][y] = self.Iab.oovv/beta; L2[2][y] = self.Ib.oovv/beta
             K._u_LS_TS(L1[0][y], L1[1][y], self.Ia, self.Ib, self.Iab, T1a[y], T1b[y], fac=1.0/beta)
-        L1, L2 = tuple(L1), tuple(L2)
+        return tuple(L1), tuple(L2)
+
+    def solve_lambda(self):
+        if self.T2 is None:
+            self.kernel()
+        L1, L2 = self._lambda_init()
         for it in range(self.max_iter):
             L1n, L2n = self._lambda_update(L1, L2)
             r = self._norm([a - b for a, b in zip(L1n + L2n, L1 + L2)])/(self._norm(L2) + 0.1)
             d = self.damp
             L1 = tuple(d*a + (1 - d)*b for a, b in zip(L1, L1n)); L2 = tuple(d*a + (1 - d)*b for a, b in zip(L2, L2n))
             if not numpy.isfinite(r):
-                raise RuntimeError(f"FT-UCCSD Lambda equations diverged at iteration {it + 1}")
+                raise RuntimeError(f"{self._label} Lambda equations diverged at iteration {it + 1}")
             if r < self.tconv:
                 break
         self.L1, self.L2 = L1, L2
@@ -252,9 +258,13 @@ class FTUCCSD(lib.StreamObject):
         """full 1-RDM (a, b) and 2-RDM (aa, bb, ab) in the reference MO basis; ab: <p_a+ q_b+ s_b r_a>."""
         if self.L2 is None:
             self.solve_lambda()
+        return self._rdm12_from(self.T1, self.T2, self.L1, self.L2)
+
+    def _rdm12_from(self, T1, T2, L1, L2):
+        """densities from unrestricted amplitudes (T1a, T1b), (T2aa, T2ab, T2bb) and Lambda (L1, L2 on the grid)."""
         g, ng, beta = self.g, self.ngrid, self.beta
-        (L1a, L1b), (L2aa, L2ab, L2bb) = self._lam_int(self.L1, self.L2)
-        T1a, T1b = self.T1; T2aa, T2ab, T2bb = self.T2
+        (L1a, L1b), (L2aa, L2ab, L2bb) = self._lam_int(L1, L2)
+        T1a, T1b = T1; T2aa, T2ab, T2bb = T2
         args = lambda y: (T1a[y], T1b[y], T2aa[y], T2ab[y], T2bb[y], L1a[y], L1b[y], L2aa[y], L2ab[y], L2bb[y])
         chunks = self.chunks()
         wsum = lambda fn, s: sum(numpy.tensordot(g[y], fn(*args(y))[s], axes=1) for y in chunks)
