@@ -4,14 +4,16 @@ When the Hamiltonian and the static reference are invariant under alpha <-> beta
 two-body interaction), the unrestricted amplitudes satisfy
     T1a = T1b,  T2aa = T2bb = T2ab - P(ij) T2ab,   L1a = L1b,  L2aa = L2bb = L2ab - P(ab) L2ab,
 so only T1 = T1a, T2 = T2ab (and L1, L2 likewise) are propagated, with cqcpy's spin-adapted kernels
-(_rccsd_kernels). Free energy and densities are those of FTUCCSD (the densities are assembled from the unrestricted
-blocks rebuilt from the restricted amplitudes, a one-off m^6 step).
+(_rccsd_kernels), including the response densities: only gamma_a and Gamma_ab are evaluated, and
+Gamma_aa = Gamma_bb = Gamma_ab - P(rs) Gamma_ab.
 
 Based on kelvin's restricted imaginary-time CCSD (A. F. White and G. K.-L. Chan)."""
 import numpy
+from pyscf import lib
 from pyscf.ftcc import quadrature
 from pyscf.ftcc import _rccsd_kernels as KR
 from pyscf.ftcc.uccsd import FTUCCSD
+einsum = lib.einsum
 
 
 def _spin_blocks_t(T1, T2):
@@ -19,12 +21,6 @@ def _spin_blocks_t(T1, T2):
     (t1,), (t2,) = T1, T2
     t2aa = t2 - t2.transpose(0, 1, 2, 4, 3)
     return (t1, t1), (t2aa, t2, t2aa)
-
-
-def _spin_blocks_l(L1, L2):
-    (l1,), (l2,) = L1, L2
-    l2aa = l2 - l2.transpose(0, 1, 2, 4, 3)
-    return (l1, l1), (l2aa, l2, l2aa)
 
 
 class FTRCCSD(FTUCCSD):
@@ -86,6 +82,46 @@ class FTRCCSD(FTUCCSD):
         return (n1,), (n2,)
 
     def rdm12_blocks(self):
+        """full 1-RDM (a, b) and 2-RDM (aa, bb, ab) in the reference MO basis, from the spin-adapted response
+        densities: gamma_b = gamma_a, and Gamma_aa = Gamma_bb = Gamma_ab - P(rs) Gamma_ab (SU(2)-invariant state)."""
         if self.L2 is None:
             self.solve_lambda()
-        return self._rdm12_from(*_spin_blocks_t(self.T1, self.T2), *_spin_blocks_l(self.L1, self.L2))
+        g, beta = self.g, self.beta
+        (l1,), (l2,) = self._lam_int_r(self.L1, self.L2)
+        (t1,), (t2,) = self.T1, self.T2
+        so, sv = self.so[0], self.sv[0]
+        names = ['1rdm_ba', '1rdm_ji', '1rdm_ai', '2rdm_cdab', '2rdm_ciab', '2rdm_bcai', '2rdm_bjai', '2rdm_bjia',
+                 '2rdm_abij', '2rdm_jkai', '2rdm_kaij', '2rdm_klij']
+        P = dict.fromkeys(names, 0.0)
+        for y in self.chunks():
+            a = (t1[y], t2[y], l1[y], l2[y])
+            for nm in names:
+                P[nm] = P[nm] + numpy.tensordot(g[y], getattr(KR, 'rccsd_' + nm)(*a), axes=1)
+        pia, Pijab = numpy.tensordot(g, l1, axes=1), numpy.tensordot(g, l2, axes=1)
+        n1 = (einsum('ia,i,a->ia', pia, so, sv) + einsum('ba,b,a->ba', P['1rdm_ba'], sv, sv)
+              + einsum('ji,j,i->ji', P['1rdm_ji'], so, so) + einsum('ai,a,i->ai', P['1rdm_ai'], sv, so))/beta
+        n2 = r_n2ab(beta, so, sv, P, Pijab)
+        N = numpy.diag(self.na)
+        ga = N + n1
+        Gab = (n2 + einsum('pr,qs->pqrs', N, N) + einsum('pr,qs->pqrs', N, n1) + einsum('pr,qs->pqrs', n1, N))
+        Gaa = Gab - Gab.transpose(0, 1, 3, 2)
+        return (ga, ga.copy()), (Gaa, Gaa.copy(), Gab)
+
+
+def r_n2ab(beta, so, sv, P, Pijab):
+    """alpha-beta correlation 2-RDM from the spin-adapted response densities: FTUCCSD's u_n2rdm (ab block) with the
+    beta-alpha cross pieces replaced by their spin-flipped alpha-beta partners (P_bJAi = -P_bjia^T(23))."""
+    w = {'o': so, 'v': sv}
+    sc = lambda X, sp: einsum('pqrs,p,q,r,s->pqrs', X, w[sp[0]], w[sp[1]], w[sp[2]], w[sp[3]])
+    n2 = (sc(P['2rdm_cdab'], 'vvvv') + sc(P['2rdm_ciab'], 'vovv') + sc(P['2rdm_bcai'], 'vvvo') + sc(Pijab, 'oovv')
+          + sc(P['2rdm_bjai'], 'vovo') + sc(P['2rdm_abij'], 'vvoo') + sc(P['2rdm_jkai'], 'oovo')
+          + sc(P['2rdm_kaij'], 'ovoo') + sc(P['2rdm_klij'], 'oooo'))
+    n2 += sc(P['2rdm_ciab'], 'vovv').transpose(1, 0, 3, 2)
+    n2 += sc(P['2rdm_bcai'], 'vvvo').transpose(1, 0, 3, 2)
+    n2 += sc(P['2rdm_jkai'], 'oovo').transpose(1, 0, 3, 2)
+    n2 += sc(P['2rdm_kaij'], 'ovoo').transpose(1, 0, 3, 2)
+    PbJAi = -P['2rdm_bjia'].transpose(0, 1, 3, 2)
+    n2 -= sc(PbJAi, 'vovo').transpose(0, 1, 3, 2)
+    n2 -= sc(PbJAi, 'vovo').transpose(1, 0, 2, 3)
+    n2 += sc(P['2rdm_bjai'], 'vovo').transpose(1, 0, 3, 2)
+    return n2/beta

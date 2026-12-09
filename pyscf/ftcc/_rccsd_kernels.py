@@ -1,5 +1,6 @@
 # Spin-adapted (restricted, closed-shell-type) CCSD kernels used by pyscf.ftcc for spin-unpolarized references:
-# amplitude residual (Stanton-Gauss intermediates) and Lambda equations, evaluated on a block of imaginary-time nodes.
+# amplitude residual (Stanton-Gauss intermediates), Lambda equations and response-density pieces, evaluated on a
+# block of imaginary-time nodes.
 # Amplitudes: T1 = T1(alpha), T2 = T2(alpha beta), likewise L1, L2; integrals: F the alpha Fock blocks, I the spatial
 # (non-antisymmetrized) blocks <pq|rs> with fields vvvv, vvvo, vvov, vovv, ovvv, vvoo, vovo, ovvo, voov, ovov, oovv,
 # vooo, ovoo, oovo, ooov, oooo.
@@ -375,3 +376,208 @@ def _rccsd_Lambda_opt(L1, L2, F, I, L1old, L2old, T1old, T2old, fac=1.0):
     einsum('jl,ilab->ijab', Lt2a, I.oovv, out=tempab, alpha=0.5)
     tempab += tr(tempab, (1, 0, 3, 2))
     L2 -= fac*tempab
+
+
+def rccsd_1rdm_ba(T1, T2, L1, L2, tfac=1.0):
+    pba = einsum('ia,bi->ba', L1, T1)
+    einsum('kica,cbki->ba', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)), out=pba, alpha=0.5)
+    einsum('ikac,bcik->ba', L2, T2, out=pba)
+    return pba
+
+
+def rccsd_1rdm_ji(T1, T2, L1, L2, tfac=1.0):
+    pji = -einsum('ja,ai->ji', L1, T1)
+    einsum('kjca,caki->ji', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)), out=pji, alpha=-0.5)
+    einsum('jkac,acik->ji', L2, T2, out=pji, alpha=-1.0)
+    return pji
+
+
+def rccsd_1rdm_ai(T1, T2, L1, L2, tfac=1.0):
+    T2tempaa = T2 - tr(T2, (0, 1, 3, 2)) - einsum('bi,aj->baji', T1, T1)
+    T2tempab = T2
+
+    pai = tfac*T1
+    einsum('jb,baji->ai', L1, T2tempaa, out=pai)
+    einsum('jb,abij->ai', L1, T2tempab, out=pai)
+
+    Pac = 0.5*einsum('kjcb,abkj->ac', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)))
+    einsum('kjcb,abkj->ac', L2, T2, out=Pac)
+    einsum('ac,ci->ai', Pac, T1, out=pai, alpha=-1.0)
+
+    Pik = 0.5*einsum('kjcb,cbij->ik', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)))
+    einsum('kjcb,cbij->ik', L2, T2, out=Pik)
+    einsum('ik,ak->ai', Pik, T1, out=pai, alpha=-1.0)
+
+    return pai
+
+
+def rccsd_2rdm_cdab(T1, T2, L1, L2):
+    T2temp = T2 + einsum('ci,dj->cdij', T1, T1)
+    Pcdab = einsum('ijab,cdij->cdab', L2, T2temp)
+    return Pcdab
+
+
+def rccsd_2rdm_ciab(T1, T2, L1, L2):
+    Pciab = einsum('jiab,cj->ciab', L2, T1)
+
+    return Pciab
+
+
+def rccsd_2rdm_bcai(T1, T2, L1, L2):
+    T2temp = T2 + einsum('ci,dj->cdij', T1, T1)
+    Pbcai = einsum('ja,bcji->bcai', L1, T2temp)
+
+    LT = einsum('jlad,bdjl->ba', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)))
+    einsum('jlad,bdjl->ba', L2, T2, out=LT, alpha=2.0)
+
+    einsum('ba,ci->bcai', LT, T1, out=Pbcai, alpha=0.5)
+
+    LTtempab1 = einsum('jkad,dcki->jcai', L2 - tr(L2, (0, 1, 3, 2)), T2)
+    einsum('jkad,cdik->jcai', L2, T2 - tr(T2, (0, 1, 3, 2)), out=LTtempab1)
+    LTtempab2 = einsum('kjad,cdki->jcai', L2, T2)
+
+    einsum('jCaI,bj->bCaI', LTtempab1, T1, out=Pbcai)
+    einsum('JbaI,CJ->bCaI', LTtempab2, T1, out=Pbcai, alpha=-1.0)
+
+    einsum('jkad,bcjk,di->bcai', L2, T2temp, T1, out=Pbcai, alpha=-1.0)
+    return Pbcai
+
+
+def rccsd_2rdm_bjai(T1, T2, L1, L2):
+    T2temp = T2 + einsum('bk,ci->bcki', T1, T1)
+
+    Pbjai = -einsum('kJaC,bCkI->bJaI', L2, T2temp)
+    return Pbjai
+
+
+def rccsd_2rdm_bjia(T1, T2, L1, L2):
+    Pbjia = einsum('bi,ja->bjia', T1, L1)
+    T2temp = T2 - tr(T2, (0, 1, 3, 2)) + einsum('bk,ci->bcki', T1, T1)
+
+    einsum('kjca,bcki->bjia', L2, T2temp, out=Pbjia, alpha=-1.0)
+    einsum('kjac,bcik->bjia', L2 - tr(L2, (0, 1, 3, 2)), T2, out=Pbjia, alpha=-1.0)
+    return Pbjia
+
+
+def rccsd_2rdm_abij(T1, T2, L1, L2):
+    T2a = T2 - tr(T2, (0, 1, 3, 2))
+    L2a = L2 - tr(L2, (0, 1, 3, 2))
+    Pabij = T2.copy()
+    einsum('ai,bj->abij', T1, T1, out=Pabij)
+
+    LTki = einsum('kc,ci->ki', L1, T1)
+    tmp = -einsum('ki,abkj->abij', LTki, T2)
+    einsum('kj,abik->abij', LTki, T2, out=tmp, alpha=-1.0)
+    Pabij += tmp
+
+    LTac = einsum('kc,ak->ac', L1, T1)
+    tmp = -einsum('ac,cbij->abij', LTac, T2)
+    einsum('bc,acij->abij', LTac, T2, out=tmp, alpha=-1.0)
+    Pabij += tmp
+
+    T2tempa = T2a - einsum('bk,cj->bcjk', T1, T1)
+    LTbj = einsum('kc,bcjk->bj', L1, T2tempa)
+    einsum('kc,bcjk->bj', L1, T2, out=LTbj)
+    einsum('ai,bj->abij', LTbj, T1, out=Pabij)
+    einsum('bj,ai->abij', LTbj, T1, out=Pabij)
+
+    LToO = einsum('klcd,cdij->klij', L2, T2)
+    einsum('klij,abkl->abij', LToO, T2, out=Pabij)
+
+    LTlida = einsum('klcd,caki->lida', L2a, T2a)
+    einsum('lkdc,acik->lida', L2, T2, out=LTlida)
+
+    LTliDA = einsum('lkcd,caik->lida', L2, T2)
+    LTlIdA = einsum('klcd,caki->lida', L2a, T2)
+    einsum('lkdc,caki->lida', L2, T2a, out=LTlIdA)
+
+    tmp = 0.5*einsum('lida,dblj->abij', LTlida, T2)
+    einsum('lida,bdjl->abij', LTlIdA, T2a, out=tmp, alpha=0.5)
+    einsum('ljda,dbil->abij', LTliDA, T2, out=tmp, alpha=0.5)
+    einsum('lidb,adlj->abij', LTliDA, T2, out=tmp, alpha=0.5)
+    einsum('ljdb,adil->abij', LTlIdA, T2a, out=tmp, alpha=0.5)
+    einsum('ljdb,adil->abij', LTlida, T2, out=tmp, alpha=0.5)
+
+    Pabij += tmp
+
+    T2tempab = T2 + einsum('cj,ai->acij', T1, T1)
+    Lcb = einsum('klcd,bdkl->cb', L2a, T2a)
+    einsum('klcd,bdkl->cb', L2, T2, out=Lcb, alpha=2.0)
+    tmp = -0.5*einsum('cb,acij->abij', Lcb, T2tempab)
+    einsum('ca,cbij->abij', Lcb, T2tempab, out=tmp, alpha=-0.5)
+    Pabij += tmp
+
+    Lkj = einsum('klcd,cdjl->kj', L2a, T2a)
+    einsum('klcd,cdjl->kj', L2, T2, out=Lkj, alpha=2.0)
+    tmp = -0.5*einsum('kj,abik->abij', Lkj, T2tempab)
+    einsum('ki,abkj->abij', Lkj, T2tempab, out=tmp, alpha=-0.5)
+    Pabij += tmp
+
+    T2tempab = T2 + einsum('ci,dj->cdij', T1, T1)
+    LToO = einsum('klcd,cdij->klij', L2, T2tempab)
+    einsum('kldc,dcij->klij', L2, T2, out=LToO)
+    LTOo = -einsum('lkdc,dcij->klij', L2, T2)
+    einsum('lkcd,cdij->klij', L2, T2tempab, out=LTOo, alpha=-1.0)
+    tmp1 = einsum('klij,ak->alij', LToO, T1)
+    tmp2 = einsum('klij,ak->alij', LTOo, T1)
+    tmp = 0.25*einsum('alij,bl->abij', tmp1, T1)
+    einsum('blij,al->abij', tmp2, T1, out=tmp, alpha=-0.25)
+    Pabij += tmp
+
+    LoOoV = einsum('klcd,ci->klid', L2, T1)
+    LoOOv = -einsum('kldc,ci->klid', L2, T1)
+    LoOoO = einsum('klid,dj->klij', LoOoV, T1)
+    einsum('kljd,di->klij', LoOOv, T1, out=LoOoO, alpha=-1.0)
+    einsum('klij,abkl->abij', LoOoO, T2tempab, out=Pabij, alpha=0.25)
+    einsum('lkij,ablk->abij', LoOoO, T2, out=Pabij, alpha=0.25)
+
+    Lalid = einsum('klcd,ak,ci->alid', L2a, T1, T1)
+    LaLiD = einsum('klcd,ak,ci->alid', L2, T1, T1)
+    LaLId = -einsum('kldc,ak,ci->alid', L2, T1, T1)
+
+    tmp = einsum('alid,bdjl->abij', LaLiD, T2a)
+    einsum('bljd,adil->abij', LaLiD, T2a, out=tmp)
+    einsum('alid,dblj->abij', Lalid, T2, out=tmp)
+    einsum('aljd,dbil->abij', LaLId, T2, out=tmp)
+    einsum('blid,adlj->abij', LaLId, T2, out=tmp)
+    einsum('bljd,adil->abij', Lalid, T2, out=tmp)
+
+    Pabij -= tmp
+    return Pabij
+
+
+def rccsd_2rdm_jkai(T1, T2, L1, L2):
+    Pjkai = -einsum('jkab,bi->jkai', L2, T1)
+    return Pjkai
+
+
+def rccsd_2rdm_kaij(T1, T2, L1, L2):
+    T2temp = T2 + einsum('ci,dj->cdij', T1, T1)
+    T2aa = T2 - tr(T2, (0, 1, 3, 2))
+    Pkaij = -einsum('kb,baij->kaij', L1, T2temp)
+
+    LTo = einsum('klcd,cdil->ki', L2 - tr(L2, (0, 1, 3, 2)), T2 - tr(T2, (0, 1, 3, 2)))
+    einsum('klcd,cdil->ki', L2, T2, out=LTo, alpha=2.0)
+    tmp = -0.5*einsum('ki,aj->kaij', LTo, T1)
+    Pkaij += tmp
+
+    Lklid = einsum('klcd,ci->klid', L2 - tr(L2, (0, 1, 3, 2)), T1)
+    LkLiD = einsum('klcd,ci->klid', L2, T1)
+    LkLId = -einsum('kldc,ci->klid', L2, T1)
+
+    # (cqcpy evaluates a first `tmp` here that is overwritten unused; omitted)
+    tmp = -einsum('klid,adjl->kaij', LkLiD, T2aa)
+    einsum('klid,adjl->kaij', Lklid, T2, out=tmp, alpha=-1.0)
+    einsum('kljd,adli->kaij', LkLId, T2, out=tmp, alpha=-1.0)
+
+    Pkaij += tmp
+
+    einsum('klbd,bdij,al->kaij', L2, T2temp, T1, out=Pkaij)
+
+    return Pkaij
+
+
+def rccsd_2rdm_klij(T1, T2, L1, L2):
+    T2temp = T2 + einsum('ci,dj->cdij', T1, T1)
+    Pklij = einsum('klab,abij->klij', L2, T2temp)
+    return Pklij
