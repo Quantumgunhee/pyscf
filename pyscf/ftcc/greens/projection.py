@@ -8,13 +8,34 @@ Thermal expectation values use the cumulant-truncated functional of the FT-CCSD 
 (natural-orbital basis), evaluated by symbolic Wick contraction (_wick.py). Real poles and positive weights: causal.
 
 Solvers
-  dense    : S and M stored; one generalized Hermitian eigendecomposition gives all poles.
-  lanczos  : M never stored; Hermitian Lanczos (full reorthogonalization) on S^-1/2 M S^-1/2 with matrix-free M x,
-             one Krylov run per source operator; k steps reproduce the first 2k spectral moments of the projection.
+  dense    : S and M stored; one generalized Hermitian eigendecomposition gives all poles (O(m^9), reference).
+  lanczos  : neither S nor M stored. Generalized Lanczos for S^-1 M in the S-inner product, one chain per source,
+             all chains in lockstep; one solve with S per step by preconditioned conjugate gradients (PCG).
+             Cost O(k (1 + n_cg) m^5) per source, memory O(k m^3) per source. k steps reproduce the first 2k spectral
+             moments of the projection. (metric='dense' keeps the earlier S^-1/2 variant, which eigendecomposes S.)
+
+Iterative metric (see studies/greens/GF_EOM_PROJECTION_THEORY.md, sec. 4.8 and 6.5). The rank-3 strings are taken
+normal-ordered with respect to the Gaussian with the natural occupations n,
+    {a+ b+ i} = a+ b+ i - n_b delta_bi a+ + n_a delta_ai b+     (x = T y, T sparse unit-triangular),
+in which the lambda = 0 part of S is exactly diagonal, D_abi = (1-n_a)(1-n_b) n_i + n_a n_b (1-n_i), D_p = 1, and
+S - D is linear in the 2-cumulant. Hence
+  * D^-1 preconditions the solves with S (in y coordinates it is diagonal);
+  * strings with D_abi < prune_tol (Pauli-blocked in both orderings: near-null directions) are dropped a priori;
+    as T -> 0 the kept rank-3 set is exactly 2p1h + 2h1p;
+  * negative directions of S (cumulant errors violating T2') are found matrix-free (LOBPCG) as the lowest
+    eigenpairs of S y = mu G y and deflated with a G-orthogonal projector; negative curvature met later raises.
+    deflate_metric='raw' (G = T^T T) removes exactly the subspace the dense path removes (Euclidean eigenvectors
+    of S in the raw string basis); 'gaussian' (G = D) is invariant to rescaling the strings. When many directions
+    are negative the projected spectrum depends on this choice: a symptom of density matrices unfit for the
+    Hermitian projection. More than fail_bad_frac (25%) of the space negative raises IndefiniteMetricError.
 """
 import itertools
 import time
+import warnings
 import numpy
+import scipy.linalg
+import scipy.sparse
+import scipy.sparse.linalg
 from pyscf.ftcc.greens._wick import canonical_terms, Evaluator
 
 KPARTS = [([('c', 's'), ('a', 't')], [('h', 's', 't')], 1.0),
@@ -35,8 +56,14 @@ def _spat(X, L):
     return ''.join('u' if q < L else 'd' for q in X)
 
 
+class IndefiniteMetricError(RuntimeError):
+    """the projected overlap S has negative directions the solver was not told to deflate."""
+
+
 class ProjectionGF:
-    """cc: converged FTGCCSD (spin orbitals ordered alpha then beta; S_z-conserving Hamiltonian)."""
+    """cc: converged FT-CCSD object (FTGCCSD, FTUCCSD or FTRCCSD; rdm12() in the spin-orbital basis, alpha then
+    beta; S_z-conserving Hamiltonian)."""
+    small_space = 64        # iterative metric: below this dimension the negative directions are found by dense eigh
 
     def __init__(self, cc, rdms=None, log=print):
         self.cc, self.log = cc, log
@@ -64,8 +91,13 @@ class ProjectionGF:
                 if _spat((a, b, i), L) in ('uuu', 'udd'):
                     bas.append((3, (a, b, i)))
         self.bas = bas
+        self._blocks = {}
+        for r in (1, 3):
+            for px in PATTERNS[r]:
+                self._blocks[(r, px)] = self._make_block_index(r, px)
         self._terms()
         self.S = None; self.M = None
+        self.dropped = self.pruned = 0
 
     def _terms(self):
         t0 = time.time()
@@ -83,6 +115,9 @@ class ProjectionGF:
         self.log(f"  projection GF: {len(self.bas)} operators; symbolic terms built ({time.time() - t0:.1f} s)")
 
     def _block_index(self, rx, px):
+        return self._blocks[(rx, px)]
+
+    def _make_block_index(self, rx, px):
         L = self.L
         I = [k for k, (r, X) in enumerate(self.bas) if r == rx and _spat(X, L) == px]
         xs = numpy.array([[q - L if c == 'd' else q for q, c in zip(self.bas[k][1], px)] for k in I])
@@ -113,10 +148,11 @@ class ProjectionGF:
         self.log(f"  projection GF: dense {'+'.join(which)} built ({time.time() - t0:.1f} s)")
         return self
 
-    def M_matvec(self, x):
-        """Hermitized (M + M^T)/2 x without storing M; x is (nb,) or a batch (nb, k)."""
+    def _matvec(self, which, x):
+        """Hermitized (A + A^T)/2 x for A = S or M without storing A; x is (nb,) or a batch (nb, k)."""
         single = x.ndim == 1
         x = x[:, None] if single else x
+        terms = self.Sterms if which == 'S' else self.Mterms
         y = numpy.zeros((len(self.bas), x.shape[1]))
         for rx in (1, 3):
             for ry in (1, 3):
@@ -126,16 +162,154 @@ class ProjectionGF:
                         I, xs = self._block_index(rx, px); J, ys = self._block_index(ry, py)
                         if not I or not J:
                             continue
+                        key = (which, rx, ry, px, py)
                         xY = numpy.zeros((self.L,)*len(Y) + (x.shape[1],))
                         xY[tuple(ys.T)] = x[J]
-                        out = self.ev.matvec_terms(self.Mterms[(rx, ry)], X, Y, px, py, xY, key=(rx, ry, px, py))
+                        out = self.ev.matvec_terms(terms[(rx, ry)], X, Y, px, py, xY, key=key)
                         y[I] += 0.5*out[tuple(xs.T)]
                         xX = numpy.zeros((self.L,)*len(X) + (x.shape[1],))
                         xX[tuple(xs.T)] = x[I]
-                        outT = self.ev.matvec_terms(self.Mterms[(rx, ry)], X, Y, px, py, xX, key=(rx, ry, px, py),
-                                                    transpose=True)
+                        outT = self.ev.matvec_terms(terms[(rx, ry)], X, Y, px, py, xX, key=key, transpose=True)
                         y[J] += 0.5*outT[tuple(ys.T)]
         return y[:, 0] if single else y
+
+    def M_matvec(self, x):
+        """Hermitized (M + M^T)/2 x without storing M; x is (nb,) or a batch (nb, k)."""
+        return self._matvec('M', x)
+
+    def S_matvec(self, x):
+        """Hermitized (S + S^T)/2 x without storing S; x is (nb,) or a batch (nb, k)."""
+        return self._matvec('S', x)
+
+    # ------------------------------------------------------------------ iterative metric
+    def gaussian_metric(self):
+        """D (diagonal of the Gaussian part of S in the normal-ordered basis) and the sparse change of basis T
+        (x = T y; column of rank-3 string (a,b,i): e_abi - n_b delta_bi e_a + n_a delta_ai e_b)."""
+        n, nb = self.n, len(self.bas)
+        i1 = {X[0]: k for k, (r, X) in enumerate(self.bas) if r == 1}
+        D = numpy.ones(nb)
+        rows, cols, vals = list(range(nb)), list(range(nb)), [1.0]*nb
+        for k, (r, X) in enumerate(self.bas):
+            if r != 3:
+                continue
+            a, b, i = X
+            D[k] = (1 - n[a])*(1 - n[b])*n[i] + n[a]*n[b]*(1 - n[i])
+            if b == i:
+                rows.append(i1[a]); cols.append(k); vals.append(-n[b])
+            if a == i:
+                rows.append(i1[b]); cols.append(k); vals.append(n[a])
+        T = scipy.sparse.csr_matrix((vals, (rows, cols)), shape=(nb, nb))
+        return D, T
+
+    def _iterative_space(self, prune_tol):
+        """kept normal-ordered coordinates and the operators on them: S_K = T_K^T S T_K, M_K = T_K^T M T_K."""
+        D, T = self.gaussian_metric()
+        rank = numpy.array([r for r, _ in self.bas])
+        keep = (rank == 1) | (D >= prune_tol)
+        self.pruned = int((~keep).sum())
+        TK = T[:, numpy.flatnonzero(keep)].tocsc()
+        self._TK = TK
+        TKt = TK.T.tocsr()
+        DK = D[keep]
+        Sop = lambda Y: TKt @ self.S_matvec(TK @ Y)
+        Mop = lambda Y: TKt @ self.M_matvec(TK @ Y)
+        return keep, DK, Sop, Mop
+
+    def _deflation(self, DK, Sop, tol, G=None, nev0=6, max_frac=0.01, fail_frac=0.25, deflate=True):
+        """directions with S y = mu G y, mu < tol (G: diagonal DK if None, else a sparse SPD matrix); returns
+        G-orthonormal Q (or None). More than max_frac of the space: warning; more than fail_frac: error.
+        G = D (Gaussian metric) is invariant to rescaling the strings; G = T^T T removes exactly the Euclidean
+        negative/near-null eigenvectors of S in the raw string basis, i.e. the dense path's subspace."""
+        nK = len(DK)
+        Gm = scipy.sparse.diags(DK) if G is None else G
+        nev = min(nev0, nK)
+        nmax = min(max(nev, int(fail_frac*nK) + 1), nK)
+        rng = numpy.random.default_rng(7)
+        while True:
+            if nK <= self.small_space:          # tiny spaces: the matrix-free operator applied to the identity
+                mu, Z = scipy.linalg.eigh(Sop(numpy.eye(nK)), Gm.toarray())
+            else:
+                # block method (LOBPCG): the negative directions come in exactly degenerate multiplets, which a
+                # single-vector Lanczos (ARPACK) can miss; preconditioner D^-1
+                nblk = min(nev + 4, nK // 3)
+                op = scipy.sparse.linalg.LinearOperator((nK, nK), matvec=lambda v: Sop(v.reshape(nK, -1)).ravel(),
+                                                        matmat=Sop, dtype=float)
+                pre = scipy.sparse.linalg.LinearOperator((nK, nK), matvec=lambda v: v.ravel()/DK,
+                                                         matmat=lambda V: V/DK[:, None], dtype=float)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    mu, Z = scipy.sparse.linalg.lobpcg(op, rng.standard_normal((nK, nblk)), B=Gm, M=pre,
+                                                       largest=False, tol=1e-10, maxiter=2000)
+                order = numpy.argsort(mu); mu, Z = mu[order], Z[:, order]
+                res = numpy.linalg.norm(Sop(Z) - (Gm @ Z)*mu, axis=0)
+                if res[mu < tol].max(initial=0) > 1e-6:
+                    raise IndefiniteMetricError("the search for negative directions of S did not converge")
+            bad = mu < tol
+            if nK <= self.small_space or bad.sum() <= len(mu) - 4 or nev >= nmax:
+                break
+            nev = min(2*nev, nmax)
+        nbad = int(bad.sum())
+        self.metric_min = float(mu.min())
+        if nbad == 0:
+            return None
+        if nbad > fail_frac*nK or (nK > self.small_space and bad.sum() > len(mu) - 4):
+            raise IndefiniteMetricError(
+                f"at least {nbad} negative/near-null directions of S (> {fail_frac:.0%} of the space): the density "
+                "matrices are unfit for a Hermitian projection; use the dense path or better density matrices")
+        if not deflate:
+            raise IndefiniteMetricError(f"S has {nbad} directions below {tol:g} (lowest {mu.min():.3e}); "
+                                        "pass deflate=True or use method='dense'")
+        if nbad > max_frac*nK:
+            warnings.warn(f"{nbad} directions of S deflated (> {max_frac:.0%} of the space); results depend on the "
+                          "deflation metric; consider better density matrices")
+        Q = Z[:, bad]
+        Q = Q @ numpy.linalg.inv(numpy.linalg.cholesky(Q.T @ (Gm @ Q))).T      # exact G-orthonormality
+        return Q
+
+    @staticmethod
+    def _pcg(Sop, Pinv, W, tol, maxit, DK, curv_tol=1e-8, stall=50):
+        """batched preconditioned CG for S X = W (columns independent). Curvature p^T S p is judged relative to
+        p^T D p: below -curv_tol raises (S indefinite on the kept space); at roundoff level, or when the residual
+        has not dropped by 10% in `stall` iterations, the column has reached its attainable accuracy and stops."""
+        X = numpy.zeros_like(W); R = W.copy(); Z = Pinv(R); P = Z.copy()
+        rz = numpy.einsum('ij,ij->j', R, Z)
+        nrm = numpy.linalg.norm(W, axis=0)
+        its = numpy.zeros(W.shape[1], dtype=int)
+        best = nrm.copy(); last = numpy.zeros(W.shape[1], dtype=int)
+        active = numpy.flatnonzero(nrm > 0)
+        for it in range(maxit):
+            if active.size == 0:
+                break
+            Pa = P[:, active]
+            SP = Sop(Pa)
+            curv = numpy.einsum('ij,ij->j', Pa, SP)
+            rel = curv/numpy.einsum('ij,ij->j', Pa, DK[:, None]*Pa)
+            if numpy.any(rel < -curv_tol):
+                raise IndefiniteMetricError("negative curvature in the conjugate-gradient solve with S: S is "
+                                            "indefinite on the kept space")
+            ok = (rel > 1e-14) & (rz[active] > 0)
+            active, Pa, SP, curv = active[ok], Pa[:, ok], SP[:, ok], curv[ok]
+            if active.size == 0:
+                break
+            al = rz[active]/curv
+            X[:, active] += al*Pa
+            R[:, active] -= al*SP
+            its[active] += 1
+            rn = numpy.linalg.norm(R[:, active], axis=0)
+            improved = rn < 0.9*best[active]
+            best[active[improved]] = rn[improved]; last[active[improved]] = it
+            done = (rn < tol*nrm[active]) | (it - last[active] > stall)
+            Za = Pinv(R[:, active])
+            rz2 = numpy.einsum('ij,ij->j', R[:, active], Za)
+            with numpy.errstate(divide='ignore', invalid='ignore'):
+                bet = numpy.where(rz[active] > 0, rz2/rz[active], 0.0)
+            P[:, active] = Za + bet*Pa
+            rz[active] = rz2
+            done |= ~numpy.isfinite(rz2) | (rz2 <= 0)
+            active = active[~done]
+        with numpy.errstate(divide='ignore', invalid='ignore'):
+            relres = numpy.where(nrm > 0, best/nrm, 0.0)
+        return X, its, relres
 
     def _sources(self, sites=None):
         L = self.L
@@ -169,9 +343,103 @@ class ProjectionGF:
             res.append((ev, (Q.T @ v0)**2))
         return res
 
-    def poles_lanczos(self, sites=None, kmax=200, tol=1e-10):
+    def poles_lanczos(self, sites=None, kmax=200, tol=1e-10, metric='iterative', **kw):
+        """Lanczos poles and weights per source. metric='iterative' (default): generalized Lanczos with PCG, no
+        dense S (keywords prune_tol, cg_tol, cg_maxit, deflate, deflate_tol, deflate_metric, max_bad_frac,
+        fail_bad_frac); metric='dense':
+        Hermitian Lanczos on S^-1/2 M S^-1/2 after a dense eigendecomposition of S."""
+        if metric == 'dense':
+            return self._poles_lanczos_dense_metric(sites, kmax, tol)
+        return self._poles_glanczos(sites, kmax, tol, **kw)
+
+    def _poles_glanczos(self, sites=None, kmax=200, tol=1e-10, prune_tol=1e-8, cg_tol=1e-10, cg_maxit=1000,
+                        deflate=True, deflate_tol=1e-8, deflate_metric='raw', max_bad_frac=0.01,
+                        fail_bad_frac=0.25):
+        t0 = time.time()
+        keep, DK, Sop0, Mop0 = self._iterative_space(prune_tol)
+        if deflate_metric == 'gaussian':
+            G = None
+        elif deflate_metric == 'raw':
+            G = (self._TK.T @ self._TK).tocsr()
+        else:
+            raise ValueError("deflate_metric: 'gaussian' or 'raw'")
+        Q = self._deflation(DK, Sop0, deflate_tol, G=G, max_frac=max_bad_frac, fail_frac=fail_bad_frac,
+                            deflate=deflate)
+        self.dropped = 0 if Q is None else Q.shape[1]
+        if Q is None:
+            Sop, Mop = Sop0, Mop0
+            Pinv = lambda R: R/DK[:, None]
+            proj = lambda Y: Y
+        else:
+            DQ = DK[:, None]*Q if G is None else G @ Q
+            proj = lambda Y: Y - Q @ (DQ.T @ Y)            # G-orthogonal projector onto the complement of Q
+            projT = lambda Y: Y - DQ @ (Q.T @ Y)
+            Sop = lambda Y: projT(Sop0(proj(Y)))
+            Mop = lambda Y: projT(Mop0(proj(Y)))
+            Pinv = lambda R: proj(projT(R)/DK[:, None])
+        src = numpy.array(self._sources(sites)).T[keep]         # rank-1 strings are unchanged by T
+        V0 = proj(src)
+        SV0 = Sop(V0)
+        nrm2 = numpy.einsum('ij,ij->j', V0, SV0)
+        if numpy.any(nrm2 <= 0):
+            raise IndefiniteMetricError("non-positive S-norm of a source vector")
+        nsrc = V0.shape[1]
+        sq = numpy.sqrt(nrm2)
+        V = [[V0[:, s]/sq[s]] for s in range(nsrc)]
+        SV = [[SV0[:, s]/sq[s]] for s in range(nsrc)]
+        A = [[] for _ in range(nsrc)]; B = [[] for _ in range(nsrc)]
+        active = list(range(nsrc))
+        self.cg_iters = []
+        poor = []
+        for k in range(kmax):
+            W = Mop(numpy.array([V[s][-1] for s in active]).T)
+            for c, s in enumerate(active):
+                w = W[:, c]
+                a = V[s][-1] @ w
+                A[s].append(a)
+                w = w - a*SV[s][-1]
+                if B[s]:
+                    w = w - B[s][-1]*SV[s][-2]
+                for _ in range(2):                         # full reorthogonalization in the S-inner product
+                    for q, Sq in zip(V[s], SV[s]):
+                        w = w - Sq*(q @ w)
+                W[:, c] = w
+            if k == kmax - 1:
+                break
+            R, its, relres = self._pcg(Sop, Pinv, W, cg_tol, cg_maxit, DK)
+            self.cg_iters.append(its)
+            still = []
+            for c, s in enumerate(active):
+                b2 = R[:, c] @ W[:, c]
+                # a poorly solved column matters only if it continues the recursion (not at Krylov exhaustion)
+                if relres[c] > 1e-6 and b2 > (1e-6*max(B[s] + [1.0]))**2:
+                    poor.append(relres[c])
+                if b2 < -tol**2:
+                    raise IndefiniteMetricError("negative S-norm in the Lanczos recursion: S is indefinite on the "
+                                                "Krylov space")
+                if b2 > tol**2:
+                    b = numpy.sqrt(b2)
+                    B[s].append(b); V[s].append(R[:, c]/b); SV[s].append(W[:, c]/b); still.append(s)
+            active = still
+            if not active:
+                break
+        res = []
+        for s in range(nsrc):
+            a = numpy.array(A[s]); b = numpy.array(B[s][:len(a) - 1])
+            e, Qt = numpy.linalg.eigh(numpy.diag(a) + numpy.diag(b, 1) + numpy.diag(b, -1))
+            res.append((e, nrm2[s]*Qt[0]**2))
+        if poor:
+            warnings.warn(f"PCG reached only relative residual {max(poor):.1e} in {len(poor)} Lanczos steps; the "
+                          "metric is ill-conditioned on the kept space (raise prune_tol or deflate_tol)")
+        its = numpy.concatenate(self.cg_iters) if self.cg_iters else numpy.zeros(1)
+        self.log(f"  projection GF (iterative metric): kept {len(DK)} of {len(self.bas)} (pruned {self.pruned}, "
+                 f"deflated {self.dropped}); {max(len(a) for a in A)} Lanczos steps; PCG iterations mean "
+                 f"{its.mean():.1f} max {its.max()} ({time.time() - t0:.1f} s)")
+        return res
+
+    def _poles_lanczos_dense_metric(self, sites=None, kmax=200, tol=1e-10):
         """Hermitian Lanczos (full reorthogonalization) on S^-1/2 M S^-1/2, one chain per source operator,
-        all chains advanced in lockstep with one batched matrix-free M x per step."""
+        all chains advanced in lockstep with one batched matrix-free M x per step (dense S: O(m^9))."""
         Us, es = self._orthonormalizer()
         sq = numpy.sqrt(es)
 

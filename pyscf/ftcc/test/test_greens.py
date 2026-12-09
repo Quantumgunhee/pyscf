@@ -48,8 +48,74 @@ class KnownValues(unittest.TestCase):
         pg = ProjectionGF(cc, log=lambda s: None)
         w = numpy.linspace(-6, 6, 121)
         Ad = pg.kernel(w, 0.1, 'dense')
-        Al = pg.kernel(w, 0.1, 'lanczos', kmax=len(pg.bas))
+        # iterative metric (generalized Lanczos + PCG), pruning off: exact at full Krylov dimension
+        pi = ProjectionGF(cc, log=lambda s: None)
+        Al = pi.kernel(w, 0.1, 'lanczos', kmax=len(pi.bas), prune_tol=0.0)
         self.assertAlmostEqual(abs(Ad - Al).max(), 0, 8)
+        self.assertIsNone(pi.S)                # neither S nor M is ever stored on the iterative path
+        self.assertIsNone(pi.M)
+        self.assertEqual(pi.dropped, 0)
+
+    def test_S_matvec_equals_dense(self):
+        ham = ftcc.hubbard_1d(3, 1.0, 2.0)
+        cc = ftcc.FTGCCSD(ham, 0.5, ngrid=30, verbose=0); cc.kernel()
+        pg = ProjectionGF(cc, log=lambda s: None)
+        Sx = pg.S_matvec(numpy.eye(len(pg.bas)))
+        pg.build(which=('S',))
+        self.assertAlmostEqual(abs(Sx - pg.S).max(), 0, 12)
+
+    def test_U0_exact_iterative(self):
+        ham = ftcc.hubbard_1d(3, 1.0, 0.0, mu=0.1)
+        rng = numpy.random.default_rng(2); A = rng.standard_normal((3, 3)); A = 0.2*(A + A.T)
+        cc = ftcc.FTGCCSD(ham, 0.7, ftcc.OneBodyReference(ham.h + numpy.kron(numpy.eye(2), A)), ngrid=160, verbose=0)
+        cc.kernel()
+        w = numpy.linspace(-4, 4, 161)
+        Ag = ProjectionGF(cc, log=lambda s: None).kernel(w, 0.1, 'lanczos')
+        self.assertAlmostEqual(abs(Ag - exact_local_A(ham, 0.7, w, 0.1)).max(), 0, 4)
+
+    def test_indefinite_metric_deflation(self):
+        # amplify the 2-cumulant so that S gets a few negative directions (3 of 39 at c = 1.6, 17 of 39 at c = 4)
+        import warnings
+        from pyscf.ftcc.greens.projection import IndefiniteMetricError
+        ham = ftcc.hubbard_1d(3, 1.0, 2.0)
+        cc = ftcc.FTGCCSD(ham, 0.5, ngrid=30, verbose=0); cc.kernel()
+        g, G2 = cc.rdm12()
+        lam = G2 - (numpy.einsum('pr,qs->pqrs', g, g) - numpy.einsum('ps,qr->pqrs', g, g))
+        rdms = (g, G2 + 0.6*lam)
+        pd = ProjectionGF(cc, rdms=rdms, log=lambda s: None)
+        dense = pd.poles_dense()
+        pi = ProjectionGF(cc, rdms=rdms, log=lambda s: None)
+        pi.small_space = 0                                   # use the matrix-free (LOBPCG) search
+        with self.assertRaises(IndefiniteMetricError):
+            pi.poles_lanczos(kmax=4, prune_tol=0.0, deflate=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            it = pi.poles_lanczos(kmax=8, prune_tol=0.0, deflate_metric='raw')
+        self.assertEqual(pi.dropped, pd.dropped)
+        self.assertGreater(pi.dropped, 0)
+        mom = lambda P: numpy.array([numpy.mean([numpy.sum(wt*e**k) for e, wt in P]) for k in range(16)])
+        md, mi = mom(dense), mom(it)
+        self.assertAlmostEqual(abs(mi - md).max()/abs(md).max(), 0, 6)     # moments up to 15th power
+        self.assertIsNone(pi.S)
+        # a large negative fraction is refused rather than deflated
+        pf = ProjectionGF(cc, rdms=(g, G2 + 3.0*lam), log=lambda s: None)
+        pf.small_space = 0
+        with self.assertRaises(IndefiniteMetricError):
+            pf.poles_lanczos(kmax=4)
+
+    def test_pruning_low_T_limit(self):
+        # n -> 0/1: the kept rank-3 strings are exactly 2p1h (a, b empty, i filled) and 2h1p (a, b filled, i empty)
+        ham = ftcc.hubbard_1d(3, 1.0, 2.0)
+        cc = ftcc.FTGCCSD(ham, 0.5, ngrid=20, verbose=0); cc.kernel()
+        pg = ProjectionGF(cc, log=lambda s: None)
+        occ = numpy.array([1, 1, 0]*2, dtype=bool)
+        pg.n = numpy.where(occ, 1 - 1e-12, 1e-12)
+        D, _ = pg.gaussian_metric()
+        for k, (r, X) in enumerate(pg.bas):
+            if r == 3:
+                a, b, i = X
+                expect = (not occ[a] and not occ[b] and occ[i]) or (occ[a] and occ[b] and not occ[i])
+                self.assertEqual(D[k] >= 1e-8, expect)
 
     def test_chain_accuracy_and_causality(self):
         # 4-site chain, U = 2, T = 0.5, paramagnetic reference: established value max|dA| = 0.1224 (peak 0.395)
@@ -63,8 +129,6 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(A - exact_local_A(ham, 0.5, w, 0.1)).max(), 0.1224, 3)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 def _bruteforce_mbar(cc, eg):
@@ -121,3 +185,7 @@ class EOMValues(unittest.TestCase):
         w = numpy.linspace(-4, 4, 161)
         A = EOMGF(cc, log=lambda s: None).kernel(w, 0.1)
         self.assertAlmostEqual(abs(A - exact_local_A(ham, 0.7, w, 0.1)).max(), 0, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
