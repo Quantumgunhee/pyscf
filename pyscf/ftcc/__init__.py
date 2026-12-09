@@ -1,0 +1,15 @@
+"""Finite-temperature coupled cluster (FT-CC) and finite-temperature Green's functions.
+
+Based on kelvin by A. F. White and G. K.-L. Chan (FT-CC: J. Chem. Theory Comput. 14, 5690 (2018);
+J. Chem. Phys. 152, 224104 (2020)) and its companion library cqcpy; re-implemented here without those
+dependencies, with C kernels for the imaginary-time (Volterra) quadrature (pyscf/lib/ftcc).
+
+Modules
+  hamiltonian   grand-canonical spin-orbital Hamiltonians (Hubbard, Anderson impurity, generic integrals)
+  reference     reference one-body operators: fixed one-body, thermal HF, time-dependent thermal HF
+  gccsd         FT-CCSD (general spin orbitals): amplitudes, Lambda, Lambda-based 1-/2-RDMs
+  greens        real-frequency Green's functions (projection-based with Lanczos; EOM-based)
+"""
+from pyscf.ftcc.hamiltonian import FTHamiltonian, hubbard_1d, anderson_impurity
+from pyscf.ftcc.reference import OneBodyReference, ThermalHF, TDThermalHF
+from pyscf.ftcc.gccsd import FTGCCSD
