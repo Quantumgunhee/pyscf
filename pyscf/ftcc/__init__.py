@@ -7,9 +7,12 @@ dependencies, with C kernels for the imaginary-time (Volterra) quadrature (pyscf
 Modules
   hamiltonian   grand-canonical spin-orbital Hamiltonians (Hubbard, Anderson impurity, generic integrals)
   reference     reference one-body operators: fixed one-body, thermal HF, time-dependent thermal HF
-  gccsd         FT-CCSD (general spin orbitals): amplitudes, Lambda, Lambda-based 1-/2-RDMs
+  gccsd         FT-CCSD (general spin orbitals): amplitudes, Lambda, Lambda-based 1-/2-RDMs; static and
+                time-dependent references
+  uccsd         FT-CCSD with alpha/beta blocks (static S_z-conserving references), for larger systems
   greens        real-frequency Green's functions (projection-based with Lanczos; EOM-based)
 """
 from pyscf.ftcc.hamiltonian import FTHamiltonian, hubbard_1d, anderson_impurity
 from pyscf.ftcc.reference import OneBodyReference, ThermalHF, TDThermalHF
 from pyscf.ftcc.gccsd import FTGCCSD
+from pyscf.ftcc.uccsd import FTUCCSD
