@@ -56,6 +56,18 @@ class KnownValues(unittest.TestCase):
         self.assertIsNone(pi.M)
         self.assertEqual(pi.dropped, 0)
 
+    def test_compiled_products_equal_per_term(self):
+        ham = ftcc.hubbard_1d(3, 1.0, 2.0)
+        cc = ftcc.FTGCCSD(ham, 0.5, ngrid=30, verbose=0); cc.kernel()
+        pg = ProjectionGF(cc, log=lambda s: None)
+        x = numpy.random.default_rng(1).standard_normal((len(pg.bas), 3))
+        pg.compiled = True
+        Mc, Sc = pg.M_matvec(x), pg.S_matvec(x)
+        pg.compiled = False
+        Mr, Sr = pg.M_matvec(x), pg.S_matvec(x)
+        self.assertAlmostEqual(abs(Mc - Mr).max()/abs(Mr).max(), 0, 12)
+        self.assertAlmostEqual(abs(Sc - Sr).max()/abs(Sr).max(), 0, 12)
+
     def test_S_matvec_equals_dense(self):
         ham = ftcc.hubbard_1d(3, 1.0, 2.0)
         cc = ftcc.FTGCCSD(ham, 0.5, ngrid=30, verbose=0); cc.kernel()

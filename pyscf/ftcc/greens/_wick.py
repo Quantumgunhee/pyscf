@@ -175,3 +175,177 @@ class Evaluator:
                 self._expr_cache[ck] = contract_expression(expr, *[o.shape for o in ops], xY.shape, optimize='greedy')
             out += coef*self._expr_cache[ck](*ops, xY)
         return out
+
+
+class CompiledTerms:
+    """Matrix-free product with a sum of canonical terms, compiled once (vector-independent intermediates).
+
+    out[outl] = sum_terms coef * term[X, Y] x[inl]   (inl, outl = Y, X, or X, Y for the transpose)
+
+    Per term: Kronecker deltas are resolved into index classes (repeated classes become diagonals of x or of the
+    output); the factors split into components connected by summed (internal) indices; every component with at most
+    `cap` free indices is precomputed (O(m^6) once at most, O(m^cap) stored), larger ones are kept as their factors;
+    pieces whose free indices are covered by another piece are absorbed into it, and pairs linked by a summed index
+    are contracted while the result keeps at most `cap` free indices (no outer products: they would add storage and
+    make pieces term-specific). Terms whose remaining contraction with x is identical apart from one
+    designated piece are summed into a single group (that piece accumulated with the coefficients). One product is then
+    one cached contraction per group instead of one per term."""
+
+    absorb = True           # merge a piece into another that covers its free indices (makes a copy)
+    link = True             # contract pieces sharing a summed index (<= cap free indices)
+    min_internal = 0        # precompute a component only if it sums over at least this many internal indices
+
+    def __init__(self, ev, terms, extX, extY, patX, patY, transpose=False, cap=4, cache=None):
+        self.L = ev.L
+        cache = {} if cache is None else cache            # pieces shared across blocks and directions
+        inn, outl = (list(extX), list(extY)) if transpose else (list(extY), list(extX))
+        external = list(extX) + list(extY)
+        secof = dict(zip(external, patX + patY))
+        order = {l: k for k, l in enumerate(external)}
+        self.nout = len(outl)
+        groups = {}
+        for (facs, eyes), coef in terms.items():
+            if any(secof[b] != secof[e] for b, e in eyes):
+                continue
+            rep = {l: l for l in external}
+            for b, e in eyes:                                   # canonical eyes: (class base, member)
+                rep[e] = rep[b]
+            cls = lambda l: rep.get(l, l)
+            inv = tuple(cls(l) for l in inn)
+            outv = tuple(cls(l) for l in outl)
+            extc = set(inv) | set(outv)
+            fl = [(f[0], tuple(cls(l) for l in f[1:])) for f in facs]
+
+            def arr(name, labs):
+                sl = tuple(ev.sec[secof[l]] if l in extc else slice(None) for l in labs)
+                return ev.T[name][sl]
+            sect = lambda labs: tuple(secof[l] if l in extc else '*' for l in labs)
+            # components through internal labels
+            par = list(range(len(fl)))
+
+            def g(i):
+                while par[i] != i:
+                    i = par[i]
+                return i
+            for i, j in itertools.combinations(range(len(fl)), 2):
+                if (set(fl[i][1]) & set(fl[j][1])) - extc:
+                    par[g(j)] = g(i)
+            comps = defaultdict(list)
+            for i in range(len(fl)):
+                comps[g(i)].append(fl[i])
+            pieces = []                                          # (labels, array, key)
+            for comp in comps.values():
+                labs = sorted(set(l for _, ls in comp for l in ls) & extc, key=order.get)
+                nint = len(set(l for _, ls in comp for l in ls) - extc)
+                if len(labs) <= cap and (nint >= self.min_internal or len(comp) == 1):
+                    ck = ('C', tuple(comp), tuple(labs), sect(labs) + sect([l for _, ls in comp for l in ls]))
+                    if ck not in cache:
+                        cache[ck] = self._contract(comp, labs, arr)
+                    pieces.append(cache[ck])
+                else:
+                    pieces += [(ls, arr(nm, ls), (('F', nm) + ls,)) for nm, ls in comp]
+            for l in outv:                                       # output classes carried by nothing: broadcast
+                if l not in inv and not any(l in p[0] for p in pieces):
+                    pieces.append(((l,), numpy.ones(self.L), (('1', l),)))
+            pieces = self._merge(pieces, set(inv) | set(outv), cap, order, cache, sect, self.absorb, self.link)
+            pieces.sort(key=lambda p: (-len(p[0]), p[2]))
+            if pieces:
+                des, others = pieces[0], pieces[1:]
+                key = (inv, outv, tuple((p[0], p[2]) for p in others), des[0])
+                if key not in groups:
+                    groups[key] = [[(coef, des[1])], [p[1] for p in others], [p[0] for p in others], des[0]]
+                else:
+                    groups[key][0].append((coef, des[1]))
+            else:
+                key = (inv, outv, (), None)
+                if key not in groups:
+                    groups[key] = [coef, [], [], None]
+                else:
+                    groups[key][0] += coef
+        self.groups = []
+        for (inv, outv, _, dlabs), (dlist, oarr, olabs, _) in groups.items():
+            if dlabs is None:
+                dsum, scal = None, dlist
+            elif len(dlist) == 1:                  # single term: keep the (possibly shared or view) piece as is
+                scal, dsum = dlist[0]
+            else:
+                dsum, scal = sum(c*a for c, a in dlist), 1.0
+            ops, labs = ([dsum] if dlabs is not None else []) + oarr, ([dlabs] if dlabs is not None else []) + olabs
+            letters = {}
+            let = lambda l: letters.setdefault(l, LETTERS[len(letters)])
+            ucls = list(dict.fromkeys(outv))
+            subs = [''.join(let(l) for l in ls) for ls in labs]
+            expr = ','.join(subs + [''.join(let(l) for l in inv) + 'Z']) + '->' + ''.join(let(l) for l in ucls) + 'Z'
+            self.groups.append((expr, ops, scal, [[k for k, l in enumerate(outv) if l == u] for u in ucls], {}))
+        self.nterms = sum(1 for _ in terms)
+
+    @staticmethod
+    def _contract(comp, labs, arr):
+        letters = {}
+        let = lambda l: letters.setdefault(l, LETTERS[len(letters)])
+        subs = [''.join(let(l) for l in ls) for _, ls in comp]
+        out = ''.join(let(l) for l in labs)
+        val = contract(','.join(subs) + '->' + out, *[arr(nm, ls) for nm, ls in comp], optimize='greedy') \
+            if comp else numpy.ones(())
+        return (tuple(labs), numpy.asarray(val), tuple(sorted(('C', nm) + ls for nm, ls in comp)))
+
+    @staticmethod
+    def _merge(pieces, ext, cap, order, cache, sect, absorb=True, link=True):
+        """absorb pieces covered by another; then merge pairs while the free labels stay <= cap."""
+        def free(labs, others):
+            keep = set(ext)
+            for p in others:
+                keep |= set(p[0])
+            return [l for l in labs if l in keep]
+
+        def combine(a, b, rest):
+            labs = list(dict.fromkeys(a[0] + b[0]))
+            out = free(labs, rest)
+            ck = ('M', a[0], a[2], b[0], b[2], tuple(out), sect(labs))
+            if ck in cache:
+                return cache[ck]
+            letters = {}
+            let = lambda l: letters.setdefault(l, LETTERS[len(letters)])
+            val = contract(''.join(let(l) for l in a[0]) + ',' + ''.join(let(l) for l in b[0]) + '->'
+                           + ''.join(let(l) for l in out), a[1], b[1])
+            cache[ck] = (tuple(out), val, tuple(sorted(a[2] + b[2])))
+            return cache[ck]
+        changed = True
+        while changed and len(pieces) > 1:
+            changed = False
+            best = None
+            for i, j in itertools.permutations(range(len(pieces)), 2):
+                a, b = pieces[i], pieces[j]
+                rest = [p for k, p in enumerate(pieces) if k not in (i, j)]
+                nfree = len(free(list(dict.fromkeys(a[0] + b[0])), rest))
+                covered = set(b[0]) <= set(a[0])
+                linked = bool((set(a[0]) & set(b[0])) - set(ext))   # contraction over a summed index
+                if not ((covered and absorb) or (linked and link)):  # no pure outer products: they only add storage
+                    continue
+                covered = covered and absorb
+                if nfree <= cap and (covered or best is None or nfree < best[0]):
+                    cand = (0 if covered else nfree, i, j)
+                    if best is None or cand < best:
+                        best = cand
+            if best is not None:
+                _, i, j = best
+                rest = [p for k, p in enumerate(pieces) if k not in (i, j)]
+                pieces = rest + [combine(pieces[i], pieces[j], rest)]
+                changed = True
+        return pieces
+
+    def __call__(self, xin, out):
+        """out (L,)*nout + (k,) += sum of groups applied to xin (L,)*nin + (k,)."""
+        L, k = self.L, xin.shape[-1]
+        for expr, ops, scal, slots, cache in self.groups:
+            fn = cache.get(k)
+            if fn is None:
+                fn = cache[k] = contract_expression(expr, *[o.shape for o in ops], xin.shape, optimize='greedy')
+            R = fn(*ops, xin)
+            if scal != 1.0:
+                R = scal*R
+            st = out.strides
+            view = numpy.lib.stride_tricks.as_strided(
+                out, shape=(L,)*len(slots) + (k,), strides=tuple(sum(st[s] for s in sl) for sl in slots) + (st[-1],))
+            view += R
+        return out

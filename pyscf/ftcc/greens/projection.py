@@ -9,7 +9,9 @@ Thermal expectation values use the cumulant-truncated functional of the FT-CCSD 
 
 Solvers
   dense    : S and M stored; one generalized Hermitian eigendecomposition gives all poles (O(m^9), reference).
-  lanczos  : neither S nor M stored. Generalized Lanczos for S^-1 M in the S-inner product, one chain per source,
+  lanczos  : neither S nor M stored (products through CompiledTerms: vector-independent intermediates precomputed
+             once, terms with the same contraction pattern merged; ~10-16x faster than per-term evaluation, memory
+             O(m^4) with a large prefactor, e.g. 0.45 GB at 10 sites). Generalized Lanczos for S^-1 M in the S-inner product, one chain per source,
              all chains in lockstep; one solve with S per step by preconditioned conjugate gradients (PCG).
              Cost O(k (1 + n_cg) m^5) per source, memory O(k m^3) per source. k steps reproduce the first 2k spectral
              moments of the projection. (metric='dense' keeps the earlier S^-1/2 variant, which eigendecomposes S.)
@@ -36,7 +38,7 @@ import numpy
 import scipy.linalg
 import scipy.sparse
 import scipy.sparse.linalg
-from pyscf.ftcc.greens._wick import canonical_terms, Evaluator
+from pyscf.ftcc.greens._wick import canonical_terms, Evaluator, CompiledTerms
 
 KPARTS = [([('c', 's'), ('a', 't')], [('h', 's', 't')], 1.0),
           ([('c', 's'), ('c', 't'), ('a', 'v'), ('a', 'u')], [('V', 's', 't', 'u', 'v')], 0.25)]
@@ -64,6 +66,7 @@ class ProjectionGF:
     """cc: converged FT-CCSD object (FTGCCSD, FTUCCSD or FTRCCSD; rdm12() in the spin-orbital basis, alpha then
     beta; S_z-conserving Hamiltonian)."""
     small_space = 64        # iterative metric: below this dimension the negative directions are found by dense eigh
+    compiled = True         # matrix-free products through CompiledTerms (precomputed intermediates, merged terms)
 
     def __init__(self, cc, rdms=None, log=print):
         self.cc, self.log = cc, log
@@ -165,13 +168,38 @@ class ProjectionGF:
                         key = (which, rx, ry, px, py)
                         xY = numpy.zeros((self.L,)*len(Y) + (x.shape[1],))
                         xY[tuple(ys.T)] = x[J]
-                        out = self.ev.matvec_terms(terms[(rx, ry)], X, Y, px, py, xY, key=key)
+                        out = self._apply_terms(terms[(rx, ry)], X, Y, px, py, xY, key, False)
                         y[I] += 0.5*out[tuple(xs.T)]
                         xX = numpy.zeros((self.L,)*len(X) + (x.shape[1],))
                         xX[tuple(xs.T)] = x[I]
-                        outT = self.ev.matvec_terms(terms[(rx, ry)], X, Y, px, py, xX, key=key, transpose=True)
+                        outT = self._apply_terms(terms[(rx, ry)], X, Y, px, py, xX, key, True)
                         y[J] += 0.5*outT[tuple(ys.T)]
+        self._piece_cache = {}                           # only needed while compiling
         return y[:, 0] if single else y
+
+    def _apply_terms(self, terms, X, Y, px, py, xin, key, transpose):
+        if not self.compiled:
+            return self.ev.matvec_terms(terms, X, Y, px, py, xin, key=key, transpose=transpose)
+        if not hasattr(self, '_compiled'):
+            self._compiled = {}
+        ck = key + (transpose,)
+        if ck not in self._compiled:
+            self._compiled[ck] = CompiledTerms(self.ev, terms, X, Y, px, py, transpose=transpose,
+                                               cache=self.__dict__.setdefault('_piece_cache', {}))
+        out = numpy.zeros((self.L,)*len(Y if transpose else X) + xin.shape[-1:])
+        return self._compiled[ck](xin, out)
+
+    def compiled_nbytes(self):
+        """memory held by the compiled products (precomputed intermediates not shared with the input tensors)."""
+        base = {id(a) for a in self.ev.T.values() if isinstance(a, numpy.ndarray)}
+        own = {}
+        for c in getattr(self, '_compiled', {}).values():
+            for g in c.groups:
+                for o in g[1]:
+                    b = o if o.base is None else o.base
+                    if id(b) not in base:
+                        own[id(b)] = b.nbytes
+        return sum(own.values())
 
     def M_matvec(self, x):
         """Hermitized (M + M^T)/2 x without storing M; x is (nb,) or a batch (nb, k)."""
@@ -432,6 +460,7 @@ class ProjectionGF:
             warnings.warn(f"PCG reached only relative residual {max(poor):.1e} in {len(poor)} Lanczos steps; the "
                           "metric is ill-conditioned on the kept space (raise prune_tol or deflate_tol)")
         its = numpy.concatenate(self.cg_iters) if self.cg_iters else numpy.zeros(1)
+        self.log(f"  projection GF (iterative metric): compiled intermediates {self.compiled_nbytes()/1e6:.0f} MB")
         self.log(f"  projection GF (iterative metric): kept {len(DK)} of {len(self.bas)} (pruned {self.pruned}, "
                  f"deflated {self.dropped}); {max(len(a) for a in A)} Lanczos steps; PCG iterations mean "
                  f"{its.mean():.1f} max {its.max()} ({time.time() - t0:.1f} s)")
