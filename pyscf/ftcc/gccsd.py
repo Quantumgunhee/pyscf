@@ -209,6 +209,9 @@ class FTGCCSD(lib.StreamObject):
             T1 = self.damp*T1 + (1 - self.damp)*T1n
             T2 = self.damp*T2 + (1 - self.damp)*T2n
             E = self._energy(T1, T2)
+            if not numpy.isfinite(E) or not numpy.isfinite(r):
+                raise RuntimeError(f"FT-CCSD diverged at iteration {it + 1} (try damp > 0, more grid points, "
+                                   "or a different reference)")
             if abs(E - Eold) < self.econv and r < self.tconv:
                 conv = True
                 break
@@ -251,6 +254,8 @@ class FTGCCSD(lib.StreamObject):
             r = (numpy.linalg.norm(L1n - L1) + numpy.linalg.norm(L2n - L2))/(numpy.linalg.norm(L2) + 0.1)
             L1 = self.damp*L1 + (1 - self.damp)*L1n
             L2 = self.damp*L2 + (1 - self.damp)*L2n
+            if not numpy.isfinite(r):
+                raise RuntimeError(f"FT-CCSD Lambda equations diverged at iteration {it + 1}")
             if r < self.tconv:
                 break
         self.L1, self.L2 = L1, L2
