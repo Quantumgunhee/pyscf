@@ -80,10 +80,6 @@ class KnownValues(unittest.TestCase):
         self.assertIsInstance(cc.ref, ftcc.ThermalHF)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UnrestrictedValues(unittest.TestCase):
     def test_uccsd_equals_gccsd(self):
         for ref in ('pm', 'thf'):
@@ -94,10 +90,14 @@ class UnrestrictedValues(unittest.TestCase):
             cu = ftcc.FTUCCSD(ham, 0.5, r, ngrid=30, verbose=0)
             self.assertAlmostEqual(cg.kernel(), cu.kernel(), 10)
             (gg, G2g), (gu, G2u) = cg.rdm12(), cu.rdm12()
-            self.assertAlmostEqual(abs(gg - gu).max(), 0, 9)
-            self.assertAlmostEqual(abs(G2g - G2u).max(), 0, 9)
+            self.assertAlmostEqual(abs(gg - gu).max(), 0, 8)      # identical up to convergence (tconv 1e-8)
+            self.assertAlmostEqual(abs(G2g - G2u).max(), 0, 8)
 
     def test_uccsd_rejects_time_dependent_reference(self):
         ham = ftcc.hubbard_1d(3, 1.0, 1.0)
         with self.assertRaises(NotImplementedError):
             ftcc.FTUCCSD(ham, 0.5, ftcc.TDThermalHF(ham, 0.5, path=lambda t: ham.h))
+
+
+if __name__ == "__main__":
+    unittest.main()
