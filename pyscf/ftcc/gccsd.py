@@ -100,7 +100,16 @@ class FTGCCSD(lib.StreamObject):
     # ------------------------------------------------------------------ frames and integrals
     def _setup_static(self):
         ham, beta, mu = self.ham, self.beta, self.ham.mu
-        en, C = numpy.linalg.eigh(self.ref.F0)
+        F0, L = self.ref.F0, ham.nspatial
+        if 2*L == ham.nso and abs(F0[:L, L:]).max() < 1e-14 and abs(F0[L:, :L]).max() < 1e-14:
+            # S_z-conserving reference: spin-pure orbitals (alpha block, then beta block)
+            en = numpy.zeros(2*L); C = numpy.zeros((2*L, 2*L))
+            for sb in (slice(0, L), slice(L, 2*L)):
+                en[sb], C[sb, sb] = numpy.linalg.eigh(F0[sb, sb])
+            self.spin_pure = True
+        else:
+            en, C = numpy.linalg.eigh(F0)
+            self.spin_pure = False
         self.en, self.C = en, C
         self.n = thermal.fermi(beta, en, mu)
         sfo, sfv = numpy.sqrt(self.n), numpy.sqrt(thermal.fermi_v(beta, en, mu))

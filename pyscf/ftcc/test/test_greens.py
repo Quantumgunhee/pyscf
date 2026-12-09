@@ -65,3 +65,59 @@ class KnownValues(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _bruteforce_mbar(cc, eg):
+    """dense superfermion construction of Mbar on the EOMGF basis (tiny systems only)."""
+    m = cc.ham.nso; D = 2**m
+    a = [x.toarray() for x in _jw(m)]; ad = [x.T for x in a]
+    hm = cc.C.T @ cc.ham.h @ cc.C - cc.ham.mu*numpy.eye(m)
+    K = sum(hm[p, q]*ad[p] @ a[q] for p in range(m) for q in range(m))
+    for p, q, r, s in itertools.product(range(m), repeat=4):
+        if abs(cc.erimo[p, q, r, s]) > 1e-14:
+            K = K + 0.25*cc.erimo[p, q, r, s]*ad[p] @ ad[q] @ a[s] @ a[r]
+    I = numpy.eye(D); Pd = numpy.diag([(-1.0)**bin(s).count("1") for s in range(D)]); PP = numpy.kron(Pd, Pd)
+    Lm = lambda A: numpy.kron(A, I); Rm = lambda B: numpy.kron(I, B.T)
+    n = cc.n
+    C1 = [Lm(ad[p]) + Rm(ad[p]) @ PP for p in range(m)]; C2 = [Lm(a[p]) + Rm(a[p]) @ PP for p in range(m)]
+    D1 = [(1 - n[p])*Lm(a[p]) - n[p]*Rm(a[p]) @ PP for p in range(m)]
+    D2 = [n[p]*Lm(ad[p]) - (1 - n[p])*Rm(ad[p]) @ PP for p in range(m)]
+    c1, c2 = eg.ev.T['c1'], eg.ev.T['c2']
+    S = sum(c1[A, Ii]*C1[A] @ C2[Ii] for A in range(m) for Ii in range(m))
+    S = S + sum(c2[A, B, Ii, J]*C1[A] @ C1[B] @ C2[J] @ C2[Ii] for A, B, Ii, J in itertools.product(range(m), repeat=4)
+                if abs(c2[A, B, Ii, J]) > 1e-14)
+    import scipy.linalg
+    Lbar = scipy.linalg.expm(-S) @ (Lm(K) - Rm(K)) @ scipy.linalg.expm(S)
+    rho0 = numpy.diag([numpy.prod([n[p] if (s >> p) & 1 else 1 - n[p] for p in range(m)]) for s in range(D)]).ravel()
+    Iv = I.ravel()
+    def right(X):
+        v = rho0
+        if len(X) == 1:
+            return C1[X[0]] @ v
+        return C1[X[0]] @ (C1[X[1]] @ (C2[X[2]] @ v))
+    def left(X):
+        u = Iv
+        if len(X) == 1:
+            return D1[X[0]].T @ u
+        return ((u @ D2[X[2]]) @ D1[X[1]]) @ D1[X[0]]
+    Rv = numpy.array([right(X) for r, X in eg.bas]).T; Lv = numpy.array([left(X) for r, X in eg.bas])
+    return Lv @ Lbar @ Rv
+
+
+class EOMValues(unittest.TestCase):
+    def test_mbar_matches_bruteforce(self):
+        from pyscf.ftcc.greens import EOMGF
+        ham = ftcc.hubbard_1d(2, 1.0, 4.0)
+        cc = ftcc.FTGCCSD(ham, 1.0, ftcc.OneBodyReference(ham.fock(0.5*numpy.eye(4))), ngrid=60, verbose=0)
+        cc.kernel()
+        eg = EOMGF(cc, log=lambda s: None).build()
+        self.assertAlmostEqual(abs(eg.M - _bruteforce_mbar(cc, eg)).max(), 0, 10)
+
+    def test_eom_U0_exact(self):
+        from pyscf.ftcc.greens import EOMGF
+        ham = ftcc.hubbard_1d(3, 1.0, 0.0, mu=0.1)
+        F0 = ham.h + numpy.kron(numpy.eye(2), numpy.diag([-0.2, 0.1, 0.25]))
+        cc = ftcc.FTGCCSD(ham, 0.7, ftcc.OneBodyReference(F0), ngrid=160, verbose=0); cc.kernel()
+        w = numpy.linspace(-4, 4, 161)
+        A = EOMGF(cc, log=lambda s: None).kernel(w, 0.1)
+        self.assertAlmostEqual(abs(A - exact_local_A(ham, 0.7, w, 0.1)).max(), 0, 4)
