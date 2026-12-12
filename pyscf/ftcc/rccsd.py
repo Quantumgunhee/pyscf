@@ -58,6 +58,28 @@ class FTRCCSD(FTUCCSD):
         n2 = quadrature.volterra(n2, self.D2ab, self.ti, self.G)
         return (n1,), (n2,)
 
+    def _march_blocks(self):
+        """spin-adapted blocks T1 (= T1a) and T2 (= T2ab)."""
+        L = self.ham.nspatial
+        so, sv = self.so[0], self.sv[0]
+        return ([self.D1a, self.D2ab], [sv[:, None]*so[None, :], einsum('a,b,i,j->abij', sv, sv, so, so)],
+                [(L, L), (L, L, L, L)], 1)
+
+    def _march_residual(self, y, X):
+        r1, r2 = numpy.empty_like(X[0]), numpy.empty_like(X[1])
+        r1[:] = -self.F.vo; r2[:] = -self.I.vvoo
+        KR._r_Stanton(r1, r2, self.F, self.I, X[0], X[1], fac=-1.0)
+        return [r1, r2]
+
+    def _march_lambda(self, y, Lt):
+        sl = slice(y, y + 1)
+        (t1,), (t2,) = self.T1, self.T2
+        n1, n2 = numpy.zeros_like(Lt[0]), numpy.zeros_like(Lt[1])
+        KR._rccsd_Lambda_opt(n1, n2, self.F, self.I, Lt[0], Lt[1], t1[sl], t2[sl], fac=-1.0)
+        n1 -= self.F.ov; n2 -= self.I.oovv
+        KR._r_LS_TS(n1, self.I, t1[sl], fac=-1.0)
+        return [n1, n2]
+
     def _lam_int_r(self, L1, L2):
         va = lambda X, D: quadrature.volterra_adj(X, D, self.ti, self.g, self.G)
         return (va(L1[0], self.D1a.T),), (va(L2[0], self.D2ab.transpose(2, 3, 0, 1)),)

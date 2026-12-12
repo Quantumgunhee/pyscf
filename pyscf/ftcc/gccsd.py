@@ -11,6 +11,11 @@ Two formulations:
         K0(tau) = F0(tau) - mu,  dM/dtau = -K0 M,  M(beta) = W diag(d) W^-1,  n = d/(1+d),  B(tau) = M(tau) W,
   and the integrals at each node are those of K - K0(tau) in the modes B(tau) (see the moving-reference notes).
 
+Solvers (solver=): 'march' (default) solves the discretized amplitude equations node by node in imaginary time and
+the Lambda equations backward from beta (pyscf.ftcc.marching); 'picard' iterates sweeps over the whole trajectory
+(kelvin's scheme; optional damping). Both solve the same equations; marching is faster and stays stable at low T and
+strong coupling where the sweeps can diverge.
+
 Free energy Omega = Omega0 + Omega1 + Omega_cc. Lambda-based (orbital-unrelaxed) 1- and 2-RDMs are returned in the
 original spin-orbital basis, convention gamma_pq = <p+ q>, Gamma2_pqrs = <p+ q+ s r>.
 """
@@ -20,7 +25,7 @@ import numpy
 import scipy.linalg
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.ftcc import quadrature, thermal
+from pyscf.ftcc import quadrature, thermal, marching
 from pyscf.ftcc import _gccsd_kernels as K
 from pyscf.ftcc._batch import einsum as BE
 einsum = lib.einsum
@@ -105,7 +110,8 @@ class FTGCCSD(lib.StreamObject):
     default: thermal Hartree-Fock at temperature T (ThermalHF)."""
 
     def __init__(self, ham, T, ref=None, ngrid=40, quad='lin', singles=True, econv=1e-10, tconv=1e-8,
-                 max_iter=200, damp=0.0, verbose=logger.NOTE, max_memory=lib.param.MAX_MEMORY):
+                 max_iter=200, damp=0.0, verbose=logger.NOTE, max_memory=lib.param.MAX_MEMORY, solver='march',
+                 march_tol=1e-12, march_max_iter=200):
         if ref is None:
             from pyscf.ftcc.reference import ThermalHF
             ref = ThermalHF(ham, T)
@@ -113,6 +119,9 @@ class FTGCCSD(lib.StreamObject):
         self.beta = 1.0/T
         self.ngrid, self.quad, self.singles = ngrid, quad, singles
         self.econv, self.tconv, self.max_iter, self.damp = econv, tconv, max_iter, damp
+        if solver not in ('march', 'picard'):
+            raise ValueError("solver: 'march' or 'picard'")
+        self.solver, self.march_tol, self.march_max_iter = solver, march_tol, march_max_iter
         self.verbose = verbose
         self.max_memory = max_memory
         self.block_nodes = 16
@@ -249,9 +258,67 @@ class FTGCCSD(lib.StreamObject):
             T1n[:] = 0.0
         return T1n, T2n
 
+    # ------------------------------------------------------------------ marching
+    def _weights(self):
+        """sqrt(n), sqrt(1-n) products on the amplitude indices: T1[a,i], T2[a,b,i,j] (Lambda: transposed)."""
+        so, sv = self.sfo, self.sfv
+        return sv[:, None]*so[None, :], einsum('a,b,i,j->abij', sv, sv, so, so)
+
+    def _march_setup(self, y):
+        return y, self.integrals(slice(y, y + 1))
+
+    def _march_residual(self, ctx, X):
+        y, (F, I) = ctx
+        t1, t2 = X
+        r1, r2 = numpy.empty_like(t1), numpy.empty_like(t2)
+        r1[:] = -F.vo; r2[:] = -I.vvoo
+        K._Stanton(r1, r2, F, I, t1, t2, fac=-1.0)
+        if not self.singles:
+            r1[:] = 0.0
+        return [r1, r2]
+
+    def _march_lambda(self, ctx, Lt):
+        y, (F, I) = ctx
+        sl = slice(y, y + 1)
+        l1, l2 = numpy.zeros_like(Lt[0]), numpy.zeros_like(Lt[1])
+        K._Lambda_opt(l1, l2, F, I, Lt[0], Lt[1], self.T1[sl], self.T2[sl], fac=-1.0)
+        l1 -= F.ov; l2 -= I.oovv
+        K._LS_TS(l1, I, self.T1[sl], fac=-1.0)
+        if not self.singles:
+            l1[:] = 0.0
+        return [l1, l2]
+
+    def _kernel_march(self):
+        m = self.ham.nso
+        w1, w2 = self._weights()
+        (T1, T2), it = marching.march_forward(self.ti, self.G, [self.D1, self.D2], [w1, w2], self._march_setup,
+                                              self._march_residual, [(m, m), (m, m, m, m)], self.march_tol,
+                                              self.march_max_iter, 'FT-CCSD')
+        self.march_iters = it
+        return T1, T2, self._energy(T1, T2), True, float(it.sum())/self.ngrid
+
+    def _lambda_march(self):
+        m = self.ham.nso
+        w1, w2 = self._weights()
+        (L1, L2), it = marching.march_backward(self.ti, self.g, self.G, [self.D1.T, self.D2.transpose(2, 3, 0, 1)],
+                                               [w1.T, w2.transpose(2, 3, 0, 1)], self._march_setup,
+                                               self._march_lambda, [(m, m), (m, m, m, m)], self.march_tol,
+                                               self.march_max_iter, 'FT-CCSD')
+        self.march_lambda_iters = it
+        return L1, L2
+
     def kernel(self):
         t0 = time.time()
         self.setup()
+        if self.solver == 'march':
+            T1, T2, E, conv, its = self._kernel_march()
+            self.T1, self.T2, self.omega_cc = T1, T2, E
+            self.omega = self.omega0 + self.omega1 + E
+            self.converged = conv
+            self._note(f"FT-CCSD{'' if self.ref.static else ' (moving frame)'}: Omega = {self.omega:.12f}"
+                       f" (Omega0 {self.omega0:.8f}, Omega1 {self.omega1:.8f}, Omega_cc {E:.8f}); marching,"
+                       f" {its:.1f} sweep-equivalents ({time.time() - t0:.1f} s)")
+            return self.omega
         m, ng = self.ham.nso, self.ngrid
         T1 = numpy.zeros((ng, m, m)); T2 = numpy.zeros((ng, m, m, m, m))
         T1, T2 = self._residual(T1, T2)                     # MP2-like start (kelvin's initial guess)
@@ -297,6 +364,9 @@ class FTGCCSD(lib.StreamObject):
     def solve_lambda(self):
         if self.T2 is None:
             self.kernel()
+        if self.solver == 'march':
+            self.L1, self.L2 = self._lambda_march()
+            return self.L1, self.L2
         ng, beta = self.ngrid, self.beta
         L1 = numpy.zeros((ng,) + self.T1.shape[1:][::-1]); L2 = numpy.zeros((ng,) + self.T2.shape[1:])
         for sl in self.chunks():

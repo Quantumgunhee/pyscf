@@ -9,7 +9,7 @@ import time
 from collections import namedtuple
 import numpy
 from pyscf import lib
-from pyscf.ftcc import quadrature, thermal
+from pyscf.ftcc import quadrature, thermal, marching
 from pyscf.ftcc import _uccsd_kernels as K
 from pyscf.ftcc.gccsd import OneE, TwoE, wedge
 einsum = lib.einsum
@@ -87,7 +87,7 @@ class FTUCCSD(lib.StreamObject):
     _label = "FT-UCCSD"
 
     def __init__(self, ham, T, ref=None, ngrid=40, quad='lin', econv=1e-10, tconv=1e-8, max_iter=200, damp=0.0,
-                 verbose=1, max_memory=lib.param.MAX_MEMORY):
+                 verbose=1, max_memory=lib.param.MAX_MEMORY, solver='march', march_tol=1e-12, march_max_iter=200):
         if ref is None:
             from pyscf.ftcc.reference import ThermalHF
             ref = ThermalHF(ham, T)
@@ -100,6 +100,9 @@ class FTUCCSD(lib.StreamObject):
         self.beta = 1.0/T
         self.ngrid, self.quad = ngrid, quad
         self.econv, self.tconv, self.max_iter, self.damp = econv, tconv, max_iter, damp
+        if solver not in ('march', 'picard'):
+            raise ValueError("solver: 'march' (default; pyscf.ftcc.marching) or 'picard' (sweeps)")
+        self.solver, self.march_tol, self.march_max_iter = solver, march_tol, march_max_iter
         self.verbose = verbose
         self.max_memory = max_memory
         self.block_nodes = 16
@@ -178,9 +181,69 @@ class FTUCCSD(lib.StreamObject):
     def _norm(x):
         return numpy.sqrt(sum(numpy.linalg.norm(a)**2 for a in x))
 
+    # ------------------------------------------------------------------ marching (pyscf.ftcc.marching)
+    def _march_blocks(self):
+        """(D, weights, shapes, number of T1 blocks) of the amplitude blocks T1a, T1b, T2aa, T2ab, T2bb."""
+        L = self.ham.nspatial
+        (soa, sob), (sva, svb) = self.so, self.sv
+        w1 = lambda sv, so: sv[:, None]*so[None, :]
+        w2 = lambda va, vb, oa, ob: einsum('a,b,i,j->abij', va, vb, oa, ob)
+        D = [self.D1a, self.D1b, self.D2aa, self.D2ab, self.D2bb]
+        W = [w1(sva, soa), w1(svb, sob), w2(sva, sva, soa, soa), w2(sva, svb, soa, sob), w2(svb, svb, sob, sob)]
+        return D, W, [(L, L)]*2 + [(L, L, L, L)]*3, 2
+
+    def _march_setup(self, y):
+        return y
+
+    def _march_residual(self, y, X):
+        r = [numpy.empty_like(x) for x in X]
+        r[0][:] = -self.Fa.vo; r[1][:] = -self.Fb.vo
+        r[2][:] = -self.Ia.vvoo; r[3][:] = -self.Iab.vvoo; r[4][:] = -self.Ib.vvoo
+        K._u_Stanton(*r, self.Fa, self.Fb, self.Ia, self.Ib, self.Iab, tuple(X[:2]), tuple(X[2:]), fac=-1.0)
+        return r
+
+    def _march_lambda(self, y, Lt):
+        sl = slice(y, y + 1)
+        T1a, T1b = self.T1; T2aa, T2ab, T2bb = self.T2
+        n = [numpy.zeros_like(x) for x in Lt]
+        K._uccsd_Lambda_opt(*n, self.Fa, self.Fb, self.Ia, self.Ib, self.Iab, tuple(Lt[:2]), tuple(Lt[2:]),
+                            (T1a[sl], T1b[sl]), (T2aa[sl], T2ab[sl], T2bb[sl]), fac=-1.0)
+        n[0] -= self.Fa.ov; n[1] -= self.Fb.ov
+        n[2] -= self.Ia.oovv; n[3] -= self.Iab.oovv; n[4] -= self.Ib.oovv
+        K._u_LS_TS(n[0], n[1], self.Ia, self.Ib, self.Iab, T1a[sl], T1b[sl], fac=-1.0)
+        return n
+
+    def _kernel_march(self):
+        D, W, shapes, n1 = self._march_blocks()
+        X, it = marching.march_forward(self.ti, self.G, D, W, self._march_setup, self._march_residual, shapes,
+                                       self.march_tol, self.march_max_iter, self._label)
+        self.march_iters = it
+        return tuple(X[:n1]), tuple(X[n1:]), float(it.sum())/self.ngrid
+
+    def _lambda_march(self):
+        D, W, shapes, n1 = self._march_blocks()
+        tr = lambda A: A.T if A.ndim == 2 else A.transpose(2, 3, 0, 1)
+        Ls, it = marching.march_backward(self.ti, self.g, self.G, [tr(d) for d in D], [tr(w) for w in W],
+                                         self._march_setup, self._march_lambda, [tr(numpy.empty(s)).shape
+                                                                                 for s in shapes],
+                                         self.march_tol, self.march_max_iter, self._label)
+        self.march_lambda_iters = it
+        return tuple(Ls[:n1]), tuple(Ls[n1:])
+
     def kernel(self):
         t0 = time.time()
         self.setup()
+        if self.solver == 'march':
+            T1, T2, its = self._kernel_march()
+            E = self._energy(T1, T2)
+            self.T1, self.T2, self.omega_cc = T1, T2, E
+            self.omega = self.omega0 + self.omega1 + E
+            self.converged = True
+            if self.verbose:
+                print(f"{self._label}: Omega = {self.omega:.12f} (Omega0 {self.omega0:.8f}, Omega1 {self.omega1:.8f},"
+                      f" Omega_cc {E:.8f}); marching, {its:.1f} sweep-equivalents ({time.time() - t0:.1f} s)",
+                      flush=True)
+            return self.omega
         z1, z2 = self._zero_amplitudes()
         T1, T2 = self._residual(z1, z2)
         Eold = self._energy(T1, T2)
@@ -240,6 +303,9 @@ class FTUCCSD(lib.StreamObject):
     def solve_lambda(self):
         if self.T2 is None:
             self.kernel()
+        if self.solver == 'march':
+            self.L1, self.L2 = self._lambda_march()
+            return self.L1, self.L2
         L1, L2 = self._lambda_init()
         for it in range(self.max_iter):
             L1n, L2n = self._lambda_update(L1, L2)
