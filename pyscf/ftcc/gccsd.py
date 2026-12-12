@@ -65,6 +65,31 @@ def n2rdm_from_response(beta, sfo, sfv, P2):
     return n2
 
 
+def loop_modes(M, rtol=1e-8):
+    """Eigenvalues (descending) and right eigenvectors W of the loop propagator M(beta), assumed diagonalizable with
+    real positive eigenvalues. numpy.linalg.eig returns an arbitrary basis inside a degenerate eigenspace, which can
+    be linearly dependent (exact degeneracies are generic: k <-> -k, spin), leaving B(tau) = M(tau) W singular.
+    Eigenvalues equal to relative precision rtol are therefore grouped, and each group's eigenspace is taken from the
+    null space of M/d - 1 (SVD, orthonormal basis). Any basis of an equal-occupation eigenspace gives the same Omega."""
+    d, W = numpy.linalg.eig(M)
+    d, W = d.real, W.real
+    idx = numpy.argsort(-d)
+    d, W = d[idx], numpy.array(W[:, idx])
+    m = len(d)
+    i = 0
+    while i < m:
+        j = i + 1
+        while j < m and abs(d[i] - d[j]) <= rtol*abs(d[i]):
+            j += 1
+        if j - i > 1:
+            c = d[i:j].mean()
+            _, _, vh = numpy.linalg.svd(M/c - numpy.eye(m))
+            W[:, i:j] = vh[m - (j - i):].T
+            d[i:j] = c
+        i = j
+    return d, W
+
+
 def wedge(A, B):
     return einsum('pr,qs->pqrs', A, B) - einsum('ps,qr->pqrs', A, B)
 
@@ -147,9 +172,7 @@ class FTGCCSD(lib.StreamObject):
         m = ham.nso
         Kg = numpy.array([self.ref.F0_of(t) for t in self.ti]) - mu*numpy.eye(m)[None]
         M = self._propagate(Kg)
-        d, W = numpy.linalg.eig(M[-1])
-        d, W = d.real, W.real
-        idx = numpy.argsort(-d); d, W = d[idx], W[:, idx]
+        d, W = loop_modes(M[-1])
         self.n = d/(1.0 + d)
         self.sfo, self.sfv = numpy.sqrt(self.n), numpy.sqrt(1.0 - self.n)
         self.B = numpy.einsum('ypq,qr->ypr', M, W)

@@ -55,6 +55,25 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(gm - gs).max(), 0, 8)
         self.assertAlmostEqual(abs(G2m - G2s).max(), 0, 8)
 
+    def test_moving_degenerate_loop(self):
+        # periodic ring: the loop propagator has exactly degenerate eigenvalues (k <-> -k, spin). numpy.linalg.eig
+        # returned linearly dependent eigenvectors there, and B(tau) became singular.
+        ham = ftcc.hubbard_1d(6, 1.0, 4.0, pbc=True)
+        F0 = ham.fock(0.5*numpy.eye(12))
+        cm = ftcc.FTGCCSD(ham, 0.5, ftcc.TDThermalHF(ham, 0.5, path=lambda t: F0), ngrid=12, quad='trap', verbose=0)
+        cs = ftcc.FTGCCSD(ham, 0.5, ftcc.OneBodyReference(F0), ngrid=12, quad='trap', verbose=0)
+        self.assertAlmostEqual(cm.kernel(), cs.kernel(), 9)
+
+    def test_loop_modes_degenerate(self):
+        rng = numpy.random.default_rng(7)
+        X = rng.standard_normal((6, 6))
+        d0 = numpy.array([3.0, 3.0, 3.0, 1.0, 1.0, 0.2])
+        M = X @ numpy.diag(d0) @ numpy.linalg.inv(X)
+        d, W = ftcc.gccsd.loop_modes(M)
+        self.assertAlmostEqual(abs(d - d0).max(), 0, 9)
+        self.assertLess(numpy.linalg.cond(W), 1e4)
+        self.assertAlmostEqual(abs(M @ W - W*d[None, :]).max(), 0, 9)
+
     def _fd_check(self, make_ref, quad):
         ham = ftcc.hubbard_1d(4, 1.0, 2.0)
         T, ng = 0.5, 30
