@@ -1,17 +1,19 @@
 """Fermi-Dirac and mean-field thermodynamic helpers (numerically stable for large |beta*(e - mu)|)."""
 import numpy
+from scipy.special import expit
 
 
 def fermi(beta, e, mu):
-    """occupation 1/(1 + exp(beta (e - mu)))"""
+    """occupation 1/(1 + exp(beta (e - mu))), to full relative precision also when it is tiny (the scaled FT-CC
+    integrals need sqrt(n) and sqrt(1 - n) to relative precision: 0.5*(1 - tanh(x/2)) underflows to 0 for x > ~37)"""
     x = beta*(numpy.asarray(e, dtype=float) - mu)
-    return 0.5*(1.0 - numpy.tanh(0.5*x))
+    return expit(-x)
 
 
 def fermi_v(beta, e, mu):
-    """1 - fermi"""
+    """1 - fermi, to full relative precision"""
     x = beta*(numpy.asarray(e, dtype=float) - mu)
-    return 0.5*(1.0 + numpy.tanh(0.5*x))
+    return expit(x)
 
 
 def grand_potential0(beta, e, mu):

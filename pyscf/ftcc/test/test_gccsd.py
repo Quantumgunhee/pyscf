@@ -64,6 +64,52 @@ class KnownValues(unittest.TestCase):
         cs = ftcc.FTGCCSD(ham, 0.5, ftcc.OneBodyReference(F0), ngrid=12, quad='trap', verbose=0)
         self.assertAlmostEqual(cm.kernel(), cs.kernel(), 9)
 
+    def test_fermi_relative_precision(self):
+        # sqrt(n), sqrt(1 - n) enter the scaled integrals; they must be accurate to relative precision
+        self.assertAlmostEqual(thermal.fermi(1.0, 60.0, 0.0)/numpy.exp(-60.0), 1.0, 12)
+        self.assertAlmostEqual(thermal.fermi_v(1.0, -60.0, 0.0)/numpy.exp(-60.0), 1.0, 12)
+
+    def test_floquet_frame_vs_direct(self):
+        # ln d spans ~24: the direct eigendecomposition of M(beta) is accurate only for the largest eigenvalues,
+        # that of M(beta)^-1 only for the smallest; the Floquet frame must match both ends.
+        rng = numpy.random.default_rng(3)
+        A, Bm = rng.standard_normal((2, 6, 6)); A = A + A.T; Bm = 0.5*(Bm + Bm.T)
+        ti = numpy.linspace(0.0, 2.0, 41)
+        Kg = numpy.array([A + numpy.sin(t)*Bm for t in ti])
+        P = ftcc.gccsd.step_propagators(Kg, ti)
+        M = numpy.linalg.multi_dot(P[::-1])
+        Mi = numpy.linalg.multi_dot([numpy.linalg.inv(p) for p in P])
+        big = numpy.log(numpy.sort(numpy.linalg.eigvals(M).real)[::-1][:3])
+        small = -numpy.log(numpy.sort(numpy.linalg.eigvals(Mi).real)[3:])        # ln d[3], ln d[4], ln d[5]
+        logd, B, Bi = ftcc.gccsd.floquet_frame(Kg, ti)
+        self.assertAlmostEqual(abs(logd[:3] - big).max(), 0, 10)
+        self.assertAlmostEqual(abs(logd[3:] - small).max(), 0, 9)
+        self.assertAlmostEqual(abs(B[0] - B[-1]).max(), 0, 9)                     # periodic Floquet part
+        V = B[0][:, :2]
+        for p in P:
+            V = p @ V
+        self.assertAlmostEqual(abs(V - B[0][:, :2]*numpy.exp(logd[:2])[None, :]).max()/numpy.exp(logd[0]), 0, 12)
+        self.assertAlmostEqual(abs(numpy.einsum('ypq,yqr->ypr', B, Bi) - numpy.eye(6)).max(), 0, 10)
+
+    def test_moving_constant_path_low_T(self):
+        # beta * spread ~ 100: the old moving frame (M(beta) formed explicitly) failed here
+        ham = ftcc.hubbard_1d(4, 1.0, 4.0)
+        st = numpy.diag(numpy.concatenate([(-1.0)**numpy.arange(4), -(-1.0)**numpy.arange(4)]))
+        F0 = ham.fock(0.5*numpy.eye(8)) - 1.5*st
+        kw = dict(ngrid=101, verbose=0)
+        cm = ftcc.FTGCCSD(ham, 0.05, ftcc.TDThermalHF(ham, 0.05, path=lambda t: F0), **kw)
+        cs = ftcc.FTGCCSD(ham, 0.05, ftcc.OneBodyReference(F0), **kw)
+        self.assertAlmostEqual(cm.kernel(), cs.kernel(), 9)
+        self.assertAlmostEqual(abs(cm.rdm12()[0] - cs.rdm12()[0]).max(), 0, 8)
+
+    def test_U0_exact_moving_frame_low_T(self):
+        ham = ftcc.hubbard_1d(3, 1.0, 0.0, mu=0.2)
+        st = numpy.diag([0.8, -0.8, 0.8, -0.8, 0.8, -0.8])
+        T = 0.05
+        path = lambda t: ham.h + numpy.tanh(3*t*T)*st
+        om = ftcc.FTGCCSD(ham, T, ftcc.TDThermalHF(ham, T, path=path), ngrid=401, verbose=0).kernel()
+        self.assertAlmostEqual(om, free_omega(ham.h, 0.2, T), 4)
+
     def test_loop_modes_degenerate(self):
         rng = numpy.random.default_rng(7)
         X = rng.standard_normal((6, 6))
