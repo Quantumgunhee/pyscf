@@ -38,7 +38,7 @@ import numpy
 import scipy.linalg
 import scipy.sparse
 import scipy.sparse.linalg
-from pyscf.ftcc.greens._wick import canonical_terms, Evaluator, CompiledTerms
+from pyscf.ftcc.greens._wick import canonical_terms, Evaluator, CompiledTerms, WickCacheLimitError
 
 KPARTS = [([('c', 's'), ('a', 't')], [('h', 's', 't')], 1.0),
           ([('c', 's'), ('c', 't'), ('a', 'v'), ('a', 'u')], [('V', 's', 't', 'u', 'v')], 0.25)]
@@ -64,12 +64,26 @@ class IndefiniteMetricError(RuntimeError):
 
 class ProjectionGF:
     """cc: converged FT-CCSD object (FTGCCSD, FTUCCSD or FTRCCSD; rdm12() in the spin-orbital basis, alpha then
-    beta; S_z-conserving Hamiltonian)."""
+    beta; S_z-conserving Hamiltonian).
+
+    cache_cap: maximum free-index count for precomputed Wick contractions.
+    cache_memory: optional budget in MB for compiler-managed arrays.
+        The compiler reduces the cap per block and falls back to per-term
+        products if necessary. Input tensors, dense matrices and contraction
+        workspaces are outside this budget. None uses the requested cap
+        with cross-block reuse and no byte limit.
+    """
     small_space = 64        # iterative metric: below this dimension the negative directions are found by dense eigh
     compiled = True         # matrix-free products through CompiledTerms (precomputed intermediates, merged terms)
 
-    def __init__(self, cc, rdms=None, log=print):
+    def __init__(self, cc, rdms=None, log=print, *, cache_cap=4, cache_memory=None):
         self.cc, self.log = cc, log
+        if not isinstance(cache_cap, (int, numpy.integer)) or cache_cap < 0:
+            raise ValueError("cache_cap must be a nonnegative integer")
+        if cache_memory is not None and (not numpy.isfinite(cache_memory) or cache_memory < 0):
+            raise ValueError("cache_memory must be nonnegative and finite")
+        self.cache_cap = cache_cap
+        self._cache_bytes = None if cache_memory is None else int(cache_memory*1e6)
         ham = cc.ham
         L, m = ham.nspatial, ham.nso
         gam, G2 = cc.rdm12() if rdms is None else rdms
@@ -184,19 +198,47 @@ class ProjectionGF:
             self._compiled = {}
         ck = key + (transpose,)
         if ck not in self._compiled:
-            self._compiled[ck] = CompiledTerms(self.ev, terms, X, Y, px, py, transpose=transpose,
-                                               cache=self.__dict__.setdefault('_piece_cache', {}))
+            args = (self.ev, terms, X, Y, px, py)
+            if self._cache_bytes is None:
+                self._compiled[ck] = CompiledTerms(*args, transpose=transpose, cap=self.cache_cap,
+                                                   cache=self.__dict__.setdefault('_piece_cache', {}))
+            else:
+                remaining = self._cache_bytes - self.compiled_nbytes()
+                block = None
+                if remaining > 0:
+                    for cap in range(self.cache_cap, -1, -1):
+                        try:
+                            block = CompiledTerms(*args, transpose=transpose, cap=cap, max_bytes=remaining)
+                        except WickCacheLimitError:
+                            continue
+                        # A contraction can return a view backed by a larger array.
+                        self._compiled[ck] = block
+                        if self.compiled_nbytes() > self._cache_bytes:
+                            del self._compiled[ck]
+                            block = None
+                            continue
+                        break
+                self._compiled[ck] = block
+        if self._compiled[ck] is None:
+            return self.ev.matvec_terms(terms, X, Y, px, py, xin, key=key, transpose=transpose)
         out = numpy.zeros((self.L,)*len(Y if transpose else X) + xin.shape[-1:])
         return self._compiled[ck](xin, out)
 
     def compiled_nbytes(self):
         """memory held by the compiled products (precomputed intermediates not shared with the input tensors)."""
-        base = {id(a) for a in self.ev.T.values() if isinstance(a, numpy.ndarray)}
+        def owner(a):
+            while isinstance(a.base, numpy.ndarray):
+                a = a.base
+            return a
+
+        base = {id(owner(a)) for a in self.ev.T.values() if isinstance(a, numpy.ndarray)}
         own = {}
         for c in getattr(self, '_compiled', {}).values():
+            if c is None:
+                continue
             for g in c.groups:
                 for o in g[1]:
-                    b = o if o.base is None else o.base
+                    b = owner(o)
                     if id(b) not in base:
                         own[id(b)] = b.nbytes
         return sum(own.values())
@@ -374,11 +416,16 @@ class ProjectionGF:
     def poles_lanczos(self, sites=None, kmax=200, tol=1e-10, metric='iterative', **kw):
         """Lanczos poles and weights per source. metric='iterative' (default): generalized Lanczos with PCG, no
         dense S (keywords prune_tol, cg_tol, cg_maxit, deflate, deflate_tol, deflate_metric, max_bad_frac,
-        fail_bad_frac); metric='dense':
-        Hermitian Lanczos on S^-1/2 M S^-1/2 after a dense eigendecomposition of S."""
+        fail_bad_frac); metric='dense': Hermitian Lanczos after a dense eigendecomposition of S.
+        metric='cholesky': factor positive definite S = L L^T and apply L^-1 M L^-T,
+        keeping M matrix-free. The dense metric requires O(m^6) storage."""
         if metric == 'dense':
             return self._poles_lanczos_dense_metric(sites, kmax, tol)
-        return self._poles_glanczos(sites, kmax, tol, **kw)
+        if metric == 'cholesky':
+            return self._poles_lanczos_cholesky(sites, kmax, tol)
+        if metric == 'iterative':
+            return self._poles_glanczos(sites, kmax, tol, **kw)
+        raise ValueError("metric must be 'iterative', 'dense', or 'cholesky'")
 
     def _poles_glanczos(self, sites=None, kmax=200, tol=1e-10, prune_tol=1e-8, cg_tol=1e-10, cg_maxit=1000,
                         deflate=True, deflate_tol=1e-8, deflate_metric='raw', max_bad_frac=0.01,
@@ -477,6 +524,28 @@ class ProjectionGF:
             return (Us.T @ self.M_matvec(X))/sq[:, None]
         src = self._sources(sites)
         v0 = numpy.array([sq*(Us.T @ u) for u in src]).T          # (nk, nsrc)
+        return self._lanczos_orthonormal(Hmul, v0, kmax, tol)
+
+    def _poles_lanczos_cholesky(self, sites, kmax, tol):
+        if self.S is None:
+            self.build(which=('S',))
+        try:
+            L = scipy.linalg.cholesky(self.S, lower=True, check_finite=False)
+        except scipy.linalg.LinAlgError as err:
+            raise IndefiniteMetricError(
+                "Cholesky requires a positive definite overlap S. Use metric='dense' "
+                "or metric='iterative' to remove nonpositive directions."
+            ) from err
+
+        def Hmul(v):
+            x = scipy.linalg.solve_triangular(L, v, lower=True, trans='T', check_finite=False)
+            return scipy.linalg.solve_triangular(L, self.M_matvec(x), lower=True, check_finite=False)
+
+        self.dropped = self.pruned = 0
+        return self._lanczos_orthonormal(Hmul, L.T @ numpy.array(self._sources(sites)).T, kmax, tol)
+
+    @staticmethod
+    def _lanczos_orthonormal(Hmul, v0, kmax, tol):
         nrm2 = numpy.sum(v0*v0, axis=0)
         nsrc = v0.shape[1]
         Vs = [[v0[:, s]/numpy.sqrt(nrm2[s])] for s in range(nsrc)]

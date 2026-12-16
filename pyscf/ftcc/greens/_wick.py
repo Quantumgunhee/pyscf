@@ -170,11 +170,15 @@ class Evaluator:
             inn, outl = (extX, extY) if transpose else (extY, extX)
             expr = (','.join(subs) + ',' + ''.join(let(e) for e in inn) + zl + '->'
                     + ''.join(let(e) for e in outl) + zl)
-            ck = (key, t, transpose)
+            ck = (key, t, transpose, xY.shape[-1])
             if ck not in self._expr_cache:
                 self._expr_cache[ck] = contract_expression(expr, *[o.shape for o in ops], xY.shape, optimize='greedy')
             out += coef*self._expr_cache[ck](*ops, xY)
         return out
+
+
+class WickCacheLimitError(MemoryError):
+    """A block's precomputed tensors would exceed the compilation budget."""
 
 
 class CompiledTerms:
@@ -195,9 +199,19 @@ class CompiledTerms:
     link = True             # contract pieces sharing a summed index (<= cap free indices)
     min_internal = 0        # precompute a component only if it sums over at least this many internal indices
 
-    def __init__(self, ev, terms, extX, extY, patX, patY, transpose=False, cap=4, cache=None):
+    def __init__(self, ev, terms, extX, extY, patX, patY, transpose=False, cap=4, cache=None,
+                 max_bytes=None):
         self.L = ev.L
         cache = {} if cache is None else cache            # pieces shared across blocks and directions
+        remaining = max_bytes
+        itemsize = numpy.result_type(float, *ev.T.values()).itemsize
+
+        def reserve(elements):
+            nonlocal remaining
+            if remaining is not None:
+                remaining -= elements * itemsize
+                if remaining < 0:
+                    raise WickCacheLimitError("Wick intermediate budget exceeded")
         inn, outl = (list(extX), list(extY)) if transpose else (list(extY), list(extX))
         external = list(extX) + list(extY)
         secof = dict(zip(external, patX + patY))
@@ -240,14 +254,18 @@ class CompiledTerms:
                 if len(labs) <= cap and (nint >= self.min_internal or len(comp) == 1):
                     ck = ('C', tuple(comp), tuple(labs), sect(labs) + sect([l for _, ls in comp for l in ls]))
                     if ck not in cache:
+                        # Conservatively count output tensors even when the contraction returns a view.
+                        reserve(self.L**len(labs))
                         cache[ck] = self._contract(comp, labs, arr)
                     pieces.append(cache[ck])
                 else:
                     pieces += [(ls, arr(nm, ls), (('F', nm) + ls,)) for nm, ls in comp]
             for l in outv:                                       # output classes carried by nothing: broadcast
                 if l not in inv and not any(l in p[0] for p in pieces):
+                    reserve(self.L)
                     pieces.append(((l,), numpy.ones(self.L), (('1', l),)))
-            pieces = self._merge(pieces, set(inv) | set(outv), cap, order, cache, sect, self.absorb, self.link)
+            pieces = self._merge(pieces, set(inv) | set(outv), cap, order, cache, sect, self.absorb, self.link,
+                                 reserve=reserve)
             pieces.sort(key=lambda p: (-len(p[0]), p[2]))
             if pieces:
                 des, others = pieces[0], pieces[1:]
@@ -269,7 +287,11 @@ class CompiledTerms:
             elif len(dlist) == 1:                  # single term: keep the (possibly shared or view) piece as is
                 scal, dsum = dlist[0]
             else:
-                dsum, scal = sum(c*a for c, a in dlist), 1.0
+                reserve(2*dlist[0][1].size)
+                c, a = dlist[0]
+                dsum, scal = c*a, 1.0
+                for c, a in dlist[1:]:
+                    dsum += c*a
             ops, labs = ([dsum] if dlabs is not None else []) + oarr, ([dlabs] if dlabs is not None else []) + olabs
             letters = {}
             let = lambda l: letters.setdefault(l, LETTERS[len(letters)])
@@ -290,7 +312,7 @@ class CompiledTerms:
         return (tuple(labs), numpy.asarray(val), tuple(sorted(('C', nm) + ls for nm, ls in comp)))
 
     @staticmethod
-    def _merge(pieces, ext, cap, order, cache, sect, absorb=True, link=True):
+    def _merge(pieces, ext, cap, order, cache, sect, absorb=True, link=True, reserve=None):
         """absorb pieces covered by another; then merge pairs while the free labels stay <= cap."""
         def free(labs, others):
             keep = set(ext)
@@ -304,6 +326,10 @@ class CompiledTerms:
             ck = ('M', a[0], a[2], b[0], b[2], tuple(out), sect(labs))
             if ck in cache:
                 return cache[ck]
+            if reserve is not None:
+                sizes = dict(zip(a[0], a[1].shape))
+                sizes.update(zip(b[0], b[1].shape))
+                reserve(numpy.prod([sizes[l] for l in out], dtype=numpy.int64))
             letters = {}
             let = lambda l: letters.setdefault(l, LETTERS[len(letters)])
             val = contract(''.join(let(l) for l in a[0]) + ',' + ''.join(let(l) for l in b[0]) + '->'

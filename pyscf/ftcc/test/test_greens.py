@@ -67,6 +67,33 @@ class KnownValues(unittest.TestCase):
         Mr, Sr = pg.M_matvec(x), pg.S_matvec(x)
         self.assertAlmostEqual(abs(Mc - Mr).max()/abs(Mr).max(), 0, 12)
         self.assertAlmostEqual(abs(Sc - Sr).max()/abs(Sr).max(), 0, 12)
+        rdms = cc.rdm12()
+        for budget in (0., 0.01):
+            limited = ProjectionGF(cc, rdms=rdms, log=lambda s: None, cache_memory=budget)
+            for selection in (slice(None), 0):
+                numpy.testing.assert_allclose(limited.M_matvec(x[:, selection]), Mr[:, selection], atol=1e-12)
+                numpy.testing.assert_allclose(limited.S_matvec(x[:, selection]), Sr[:, selection], atol=1e-12)
+            self.assertLessEqual(limited.compiled_nbytes(), int(budget*1e6))
+            if budget:
+                self.assertGreater(limited.compiled_nbytes(), 0)
+                self.assertLess(limited.compiled_nbytes(), pg.compiled_nbytes())
+            else:
+                self.assertTrue(all(block is None for block in limited._compiled.values()))
+
+    def test_cholesky_metric_with_thc_rdms(self):
+        from pyscf.ftcc.thc import THCFTCCSD, onsite_thc
+
+        ham = ftcc.anderson_impurity(2., bath_levels=(-.7, .7))
+        cc = THCFTCCSD(ham.h[:3, :3], *onsite_thc([2., 0., 0.]), T=.7,
+                       shift=[1.], ngrid=20)
+        cc.kernel()
+        pg = ProjectionGF(cc, log=lambda s: None, cache_cap=3)
+        w = numpy.linspace(-4, 4, 81)
+        chol = pg.kernel(w, method='lanczos', metric='cholesky', sites=[0, 2], kmax=len(pg.bas))
+        self.assertIsNone(pg.M)
+        self.assertEqual(pg.dropped, 0)
+        dense = pg.kernel(w, sites=[0, 2])
+        numpy.testing.assert_allclose(chol, dense, atol=1e-10)
 
     def test_S_matvec_equals_dense(self):
         ham = ftcc.hubbard_1d(3, 1.0, 2.0)
@@ -105,6 +132,8 @@ class KnownValues(unittest.TestCase):
             it = pi.poles_lanczos(kmax=8, prune_tol=0.0, deflate_metric='raw')
         self.assertEqual(pi.dropped, pd.dropped)
         self.assertGreater(pi.dropped, 0)
+        with self.assertRaises(IndefiniteMetricError):
+            pd.poles_lanczos(metric='cholesky', kmax=4)
         mom = lambda P: numpy.array([numpy.mean([numpy.sum(wt*e**k) for e, wt in P]) for k in range(16)])
         md, mi = mom(dense), mom(it)
         self.assertAlmostEqual(abs(mi - md).max()/abs(md).max(), 0, 6)     # moments up to 15th power
