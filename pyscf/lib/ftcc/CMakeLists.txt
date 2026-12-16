@@ -1,5 +1,5 @@
 # Finite-temperature coupled-cluster kernels (pyscf.ftcc). Based on kelvin (White & Chan).
-add_library(ftcc SHARED ftcc_volterra.c ftcc_contract.c)
+add_library(ftcc SHARED ftcc_volterra.c ftcc_contract.c ftcc_thc.c)
 add_dependencies(ftcc np_helper)
 
 set_target_properties(ftcc PROPERTIES
