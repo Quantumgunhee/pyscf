@@ -160,8 +160,42 @@ def test_projection_gf():
     cc.solve_lambda()
     ref.solve_lambda()
     assert 'ham' not in vars(cc)
-    assert_allclose(cc.ham.eri, ham.eri)
     w = np.linspace(-3., 3., 31)
-    actual = ProjectionGF(cc).kernel(w, sites=[0])
+    pg = ProjectionGF(cc)
+    iterative = pg.kernel(w, sites=[0], method='lanczos', kmax=len(pg.bas), prune_tol=0.)
+    assert pg.M is None and pg.S is None
+    actual = pg.kernel(w, sites=[0])
+    assert 'ham' not in vars(cc)
+    assert_allclose(cc.ham.eri, ham.eri)
+    assert_allclose(iterative, actual, atol=1e-9)
     expected = ProjectionGF(ref).kernel(w, sites=[0])
     assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
+
+
+def test_factorized_projection_products():
+    """Nonorthogonal legs, same-spin exchange, spin-dependent orbitals and a batch."""
+    from pyscf.ftcc.greens import ProjectionGF
+
+    rng = np.random.default_rng(17)
+    n = 3
+    h = np.diag([-.3, .2, .5])
+    x = rng.normal(size=(n, 2)) * .35
+    z = np.array([[.8, -.4], [-.4, .6]])
+    shift = np.array([[.1, -.2], [.3, .1]])
+    kw = dict(T=1., mu=.12, ngrid=5)
+    cc = THCFTCCSD(h, x, z, shift=shift, **kw)
+    rdms = cc.rdm12()
+    ref = ProjectionGF(dense(h, x, z, shift, **kw), rdms, log=lambda *_: None).build()
+    pg = ProjectionGF(cc, rdms, log=lambda *_: None)
+    assert 'V' not in pg.ev.T
+    batch = rng.normal(size=(len(pg.bas), 2))
+    assert_allclose(pg.M_matvec(batch), ref.M @ batch, atol=1e-11)
+    assert_allclose(pg.M_matvec(batch[:, 0]), ref.M @ batch[:, 0], atol=1e-11)
+    assert_allclose(pg.S_matvec(batch), ref.S @ batch, atol=1e-11)
+    assert any(block.projections for key, block in pg._compiled.items() if key[0] == 'M')
+    pg.build(('M',))
+    assert_allclose(pg.M, ref.M, atol=1e-11)
+    limited = ProjectionGF(cc, rdms, cache_memory=0, log=lambda *_: None)
+    assert_allclose(limited.M_matvec(batch), ref.M @ batch, atol=1e-11)
+    assert limited.compiled_nbytes() == 0
+    assert 'ham' not in vars(cc)

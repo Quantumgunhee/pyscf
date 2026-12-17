@@ -267,7 +267,7 @@ class THCFTCCSD(pyscf_lib.StreamObject):
 
     @cached_property
     def ham(self):
-        """Materialize spin-orbital ERIs only for dense consumers such as ProjectionGF."""
+        """Materialize spin-orbital ERIs only for consumers that request the dense Hamiltonian."""
         n = len(self.h)
         pairs = np.einsum('pP,rP->prP', self.X, self.X)
         spatial = np.einsum('prP,qsP->pqrs', pairs @ self.Z, pairs)

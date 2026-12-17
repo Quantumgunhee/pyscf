@@ -75,9 +75,9 @@ def _canon(facs, eyes, external):
 
 
 def canonical_terms(jobs, external, connect=None):
-    """jobs: list of (slots, coef_factors, prefactor). Returns {canonical term: coefficient}."""
+    """jobs: list of (slots, coef_factors, prefactor). An optional fourth entry supplies initial Kronecker deltas."""
     acc = defaultdict(float)
-    for slots, coef_factors, pref in jobs:
+    for slots, coef_factors, pref, *extra in jobs:
         ks = set(i for i, s in enumerate(slots) if connect and s[1] in connect[0])
         ys = set(i for i, s in enumerate(slots) if connect and s[1] in connect[1])
         for sign, factors, deltas, blocks in partitions(slots):
@@ -90,7 +90,7 @@ def canonical_terms(jobs, external, connect=None):
                 while parent[x] != x:
                     parent[x] = parent[parent[x]]; x = parent[x]
                 return x
-            for x, y in deltas:
+            for x, y in deltas + (extra[0] if extra else []):
                 rx, ry = find(x), find(y)
                 if rx != ry:
                     if ry in external and rx not in external:
@@ -119,7 +119,9 @@ class Evaluator:
 
     def __init__(self, n, L2, h, V, L):
         self.L = L
-        self.T = {'n': numpy.asarray(n), 'm': 1.0 - numpy.asarray(n), 'L2': L2, 'h': h, 'V': V}
+        self.T = {'n': numpy.asarray(n), 'm': 1.0 - numpy.asarray(n), 'L2': L2, 'h': h}
+        if V is not None:
+            self.T['V'] = V
         self.sec = {'u': slice(0, L), 'd': slice(L, 2*L)}
         self._expr_cache = {}
 
@@ -362,8 +364,11 @@ class CompiledTerms:
 
     def __call__(self, xin, out):
         """out (L,)*nout + (k,) += sum of groups applied to xin (L,)*nin + (k,)."""
+        return self._apply_groups(self.groups, xin, out)
+
+    def _apply_groups(self, groups, xin, out):
         L, k = self.L, xin.shape[-1]
-        for expr, ops, scal, slots, cache in self.groups:
+        for expr, ops, scal, slots, cache in groups:
             fn = cache.get(k)
             if fn is None:
                 fn = cache[k] = contract_expression(expr, *[o.shape for o in ops], xin.shape, optimize='greedy')

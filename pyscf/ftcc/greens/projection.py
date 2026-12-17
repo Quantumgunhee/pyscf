@@ -8,10 +8,11 @@ Thermal expectation values use the cumulant-truncated functional of the FT-CCSD 
 (natural-orbital basis), evaluated by symbolic Wick contraction (_wick.py). Real poles and positive weights: causal.
 
 Solvers
+  auto     : kernel default. Full diagonalization for L <= 10 spatial orbitals, otherwise iterative
+             Lanczos with adaptive LOBPCG and PCG preconditioners.
   dense    : S and M stored; one generalized Hermitian eigendecomposition gives all poles (O(m^9), reference).
-  lanczos  : neither S nor M stored (products through CompiledTerms: vector-independent intermediates precomputed
-             once, terms with the same contraction pattern merged; ~10-16x faster than per-term evaluation, memory
-             O(m^4) with a large prefactor, e.g. 0.45 GB at 10 sites). Generalized Lanczos for S^-1 M in the S-inner product, one chain per source,
+  lanczos  : generalized Lanczos for S^-1 M in the S-inner product. By default neither S nor M is stored.
+             S uses exact spin-resolved pair contractions and M uses compiled Wick terms. One chain per source,
              all chains in lockstep; one solve with S per step by preconditioned conjugate gradients (PCG).
              Cost O(k (1 + n_cg) m^5) per source, memory O(k m^3) per source. k steps reproduce the first 2k spectral
              moments of the projection. (metric='dense' keeps the earlier S^-1/2 variant, which eigendecomposes S.)
@@ -21,7 +22,7 @@ normal-ordered with respect to the Gaussian with the natural occupations n,
     {a+ b+ i} = a+ b+ i - n_b delta_bi a+ + n_a delta_ai b+     (x = T y, T sparse unit-triangular),
 in which the lambda = 0 part of S is exactly diagonal, D_abi = (1-n_a)(1-n_b) n_i + n_a n_b (1-n_i), D_p = 1, and
 S - D is linear in the 2-cumulant. Hence
-  * D^-1 preconditions the solves with S (in y coordinates it is diagonal);
+  * D^-1 preconditions the solves with S, optionally with an adaptive spectral correction;
   * strings with D_abi < prune_tol (Pauli-blocked in both orderings: near-null directions) are dropped a priori;
     as T -> 0 the kept rank-3 set is exactly 2p1h + 2h1p;
   * negative directions of S (cumulant errors violating T2') are found matrix-free (LOBPCG) as the lowest
@@ -38,6 +39,10 @@ import numpy
 import scipy.linalg
 import scipy.sparse
 import scipy.sparse.linalg
+from pyscf.ftcc.thc import THCFTCCSD
+from . import _thc_projection
+from ._metric import SpinMetric
+from ._spectral import adaptive_pinv, screening_pinv
 from pyscf.ftcc.greens._wick import canonical_terms, Evaluator, CompiledTerms, WickCacheLimitError
 
 KPARTS = [([('c', 's'), ('a', 't')], [('h', 's', 't')], 1.0),
@@ -63,8 +68,14 @@ class IndefiniteMetricError(RuntimeError):
 
 
 class ProjectionGF:
-    """cc: converged FT-CCSD object (FTGCCSD, FTUCCSD or FTRCCSD; rdm12() in the spin-orbital basis, alpha then
+    """cc: converged FT-CCSD object (FTGCCSD, FTUCCSD, FTRCCSD or THCFTCCSD; rdm12() in the spin-orbital basis, alpha then
     beta; S_z-conserving Hamiltonian).
+
+    THCFTCCSD inputs use rotated spin factors directly for both dense and
+    iterative projections. Cost depends on the number of nonzero factor pairs.
+    The density cumulant is still dense. By default S_matvec caches exact
+    particle-particle and particle-hole blocks. A cache_cap below four or
+    explicit cache_memory budget selects the memory-limited Wick path.
 
     cache_cap: maximum free-index count for precomputed Wick contractions.
     cache_memory: optional budget in MB for compiler-managed arrays.
@@ -74,7 +85,7 @@ class ProjectionGF:
         with cross-block reuse and no byte limit.
     """
     small_space = 64        # iterative metric: below this dimension the negative directions are found by dense eigh
-    compiled = True         # matrix-free products through CompiledTerms (precomputed intermediates, merged terms)
+    compiled = True         # False selects the per-term Wick reference for both products
 
     def __init__(self, cc, rdms=None, log=print, *, cache_cap=4, cache_memory=None):
         self.cc, self.log = cc, log
@@ -82,10 +93,17 @@ class ProjectionGF:
             raise ValueError("cache_cap must be a nonnegative integer")
         if cache_memory is not None and (not numpy.isfinite(cache_memory) or cache_memory < 0):
             raise ValueError("cache_memory must be nonnegative and finite")
+        self._spin_metric = None
         self.cache_cap = cache_cap
         self._cache_bytes = None if cache_memory is None else int(cache_memory*1e6)
-        ham = cc.ham
-        L, m = ham.nspatial, ham.nso
+        self._thc = isinstance(cc, THCFTCCSD)
+        if self._thc:
+            L, m = len(cc.h), 2*len(cc.h)
+            h, mu = numpy.kron(numpy.eye(2), cc.h), cc.mu
+        else:
+            ham = cc.ham
+            L, m = ham.nspatial, ham.nso
+            h, mu = ham.h, ham.mu
         gam, G2 = cc.rdm12() if rdms is None else rdms
         if not (numpy.all(numpy.isfinite(gam)) and numpy.all(numpy.isfinite(G2))):
             raise RuntimeError("non-finite FT-CC density matrices; the FT-CCSD/Lambda solution is not usable")
@@ -96,11 +114,14 @@ class ProjectionGF:
         self.n_raw = n.copy()
         n = numpy.clip(n, 1e-10, 1 - 1e-10)
         rot4 = lambda X: numpy.einsum('ip,jq,ijkl,kr,ls->pqrs', U, U, X, U, U, optimize=True)
-        hn, Vn, G2n = U.T @ ham.h @ U, rot4(ham.eri), rot4(G2)
+        hn, G2n = U.T @ h @ U, rot4(G2)
+        Vn = None if self._thc else rot4(ham.eri)
         D = numpy.diag(n)
         L2 = G2n - (numpy.einsum('pr,qs->pqrs', D, D) - numpy.einsum('ps,qr->pqrs', D, D))
         self.L, self.m, self.U, self.n = L, m, U, n
-        self.ev = Evaluator(n, L2, hn - ham.mu*numpy.eye(m), Vn, L)
+        self.ev = Evaluator(n, L2, hn - mu*numpy.eye(m), Vn, L)
+        if self._thc:
+            self._pairs = list(_thc_projection.vertices(cc, U, self.ev))
         # basis
         bas = [(1, (p,)) for p in range(L)]
         for a, b in itertools.combinations(range(m), 2):
@@ -124,6 +145,9 @@ class ProjectionGF:
                 X = LABELS[rx]; Y = tuple(l.replace('x', 'y') for l in LABELS[ry]); ext = list(X) + list(Y)
                 self.Sterms[(rx, ry)] = canonical_terms([(_slots_dag(X) + _slots_op(Y), [], 1.0),
                                                          (_slots_op(Y) + _slots_dag(X), [], 1.0)], ext)
+                if self._thc:
+                    self.Mterms[rx, ry] = _thc_projection.moment_terms(_slots_dag(X), _slots_op(Y), self._pairs)
+                    continue
                 jobs = []
                 for ks, kc, pf in KPARTS:
                     jobs += [(_slots_dag(X) + ks + _slots_op(Y), kc, pf), (_slots_dag(X) + _slots_op(Y) + ks, kc, -pf),
@@ -157,7 +181,10 @@ class ProjectionGF:
                             tuple(ys[:, k][None, :] for k in range(ys.shape[1]))
                         for w in which:
                             terms = self.Sterms if w == 'S' else self.Mterms
-                            T = self.ev.eval_terms(terms[(rx, ry)], ext, px + py)
+                            block = terms[rx, ry]
+                            if self._thc and w == 'M':
+                                block = dict(_thc_projection.spin_filter(block, dict(zip(ext, px + py))))
+                            T = self.ev.eval_terms(block, ext, px + py)
                             mats[w][numpy.ix_(I, J)] = T[idx]
         for w in which:
             A = 0.5*(mats[w] + mats[w].T)
@@ -192,6 +219,9 @@ class ProjectionGF:
         return y[:, 0] if single else y
 
     def _apply_terms(self, terms, X, Y, px, py, xin, key, transpose):
+        cached = getattr(self, '_compiled', {}).get(key + (transpose,))
+        if self._thc and key[0] == 'M' and (not self.compiled or cached is None):
+            terms = dict(_thc_projection.spin_filter(terms, dict(zip(X + Y, px + py))))
         if not self.compiled:
             return self.ev.matvec_terms(terms, X, Y, px, py, xin, key=key, transpose=transpose)
         if not hasattr(self, '_compiled'):
@@ -199,16 +229,17 @@ class ProjectionGF:
         ck = key + (transpose,)
         if ck not in self._compiled:
             args = (self.ev, terms, X, Y, px, py)
+            compiler = _thc_projection.MomentBlock if self._thc and key[0] == 'M' else CompiledTerms
             if self._cache_bytes is None:
-                self._compiled[ck] = CompiledTerms(*args, transpose=transpose, cap=self.cache_cap,
-                                                   cache=self.__dict__.setdefault('_piece_cache', {}))
+                self._compiled[ck] = compiler(*args, transpose=transpose, cap=self.cache_cap,
+                                              cache=self.__dict__.setdefault('_piece_cache', {}))
             else:
                 remaining = self._cache_bytes - self.compiled_nbytes()
                 block = None
                 if remaining > 0:
                     for cap in range(self.cache_cap, -1, -1):
                         try:
-                            block = CompiledTerms(*args, transpose=transpose, cap=cap, max_bytes=remaining)
+                            block = compiler(*args, transpose=transpose, cap=cap, max_bytes=remaining)
                         except WickCacheLimitError:
                             continue
                         # A contraction can return a view backed by a larger array.
@@ -225,7 +256,7 @@ class ProjectionGF:
         return self._compiled[ck](xin, out)
 
     def compiled_nbytes(self):
-        """memory held by the compiled products (precomputed intermediates not shared with the input tensors)."""
+        """Bytes in cached metric blocks and Wick intermediates, excluding input tensors."""
         def owner(a):
             while isinstance(a.base, numpy.ndarray):
                 a = a.base
@@ -241,7 +272,7 @@ class ProjectionGF:
                     b = owner(o)
                     if id(b) not in base:
                         own[id(b)] = b.nbytes
-        return sum(own.values())
+        return sum(own.values()) + (self._spin_metric.nbytes if self._spin_metric is not None else 0)
 
     def M_matvec(self, x):
         """Hermitized (M + M^T)/2 x without storing M; x is (nb,) or a batch (nb, k)."""
@@ -249,6 +280,10 @@ class ProjectionGF:
 
     def S_matvec(self, x):
         """Hermitized (S + S^T)/2 x without storing S; x is (nb,) or a batch (nb, k)."""
+        if self.compiled and self.cache_cap >= 4 and self._cache_bytes is None:
+            if self._spin_metric is None:
+                self._spin_metric = SpinMetric(self)
+            return self._spin_metric(x)
         return self._matvec('S', x)
 
     # ------------------------------------------------------------------ iterative metric
@@ -285,39 +320,98 @@ class ProjectionGF:
         Mop = lambda Y: TKt @ self.M_matvec(TK @ Y)
         return keep, DK, Sop, Mop
 
-    def _deflation(self, DK, Sop, tol, G=None, nev0=6, max_frac=0.01, fail_frac=0.25, deflate=True):
+    def _metric_search(self, DK, Sop, Gm, tol, nev, nmax, pinv):
+        """LOBPCG with guard vectors for degenerate multiplets and bounded restarts."""
+        n = len(DK)
+        op = scipy.sparse.linalg.LinearOperator((n, n), matvec=lambda v: Sop(v.reshape(n, -1)).ravel(),
+                                               matmat=Sop, dtype=float)
+        pre = scipy.sparse.linalg.LinearOperator((n, n), matvec=lambda v: pinv(v.reshape(n, 1)).ravel(),
+                                                matmat=pinv, dtype=float)
+        rng = numpy.random.default_rng(7)
+        retries = 0
+        guard = 4
+        while True:
+            nblk = min(nev + guard, n // 3)
+            self.lobpcg_info['blocks'].append(nblk)
+            try:
+                with warnings.catch_warnings():
+                    # Unused positive guard vectors may not converge. Check
+                    # residuals of the eigenvectors we actually deflate below.
+                    warnings.simplefilter('ignore', UserWarning)
+                    # SciPy can emit this on every internal orthogonalization
+                    # near convergence. Independently check the Ritz pairs below.
+                    warnings.filterwarnings('ignore', message='An ill-conditioned matrix detected',
+                                            category=scipy.linalg.LinAlgWarning,
+                                            module=r'scipy\.sparse\.linalg\..*lobpcg')
+                    mu, Z = scipy.sparse.linalg.lobpcg(op, rng.standard_normal((n, nblk)), B=Gm, M=pre,
+                                                      largest=False, tol=1e-10, maxiter=2000)
+                order = numpy.argsort(mu)
+                mu, Z = mu[order], Z[:, order]
+                GZ = Gm @ Z
+                res = numpy.linalg.norm(Sop(Z) - GZ*mu, axis=0)
+                if not numpy.isfinite(mu).all() or not numpy.isfinite(res).all():
+                    raise numpy.linalg.LinAlgError("nonfinite metric eigenpairs")
+                bad = mu < tol
+                error = res[bad].max(initial=0)
+                if error > 1e-6:
+                    raise numpy.linalg.LinAlgError(f"metric eigenpair residual {error:.2e}")
+                if bad.any():
+                    # A dependent set cannot define a metric projector.
+                    numpy.linalg.cholesky(Z[:, bad].T @ GZ[:, bad])
+            except numpy.linalg.LinAlgError as exc:
+                if retries >= 2 or nblk >= min(nmax + guard, n // 3):
+                    raise IndefiniteMetricError(
+                        f"the search for negative directions of S did not converge "
+                        f"(block size {nblk}, {exc})") from exc
+                # Restart with a wider block. Reset the seed so a retry is
+                # reproducible by setting deflate_nev to the logged size.
+                retries += 1
+                nev = min(nmax, 24 if nev < 24 else nev + max(16, nev//2))
+                rng = numpy.random.default_rng(7)
+                self.log(f"  metric search: {exc}, retrying with {nev} requested eigenpairs")
+                continue
+            if bad.sum() <= len(mu) - guard or nev >= nmax:
+                return mu, Z
+            # A full block may miss part of a degenerate multiplet. This
+            # is ordinary search growth and does not consume a retry.
+            nev = min(2*nev, nmax)
+
+    def _deflation(self, DK, Sop, tol, G=None, nev0=6, max_frac=0.01, fail_frac=0.25, deflate=True,
+                   lobpcg_precond='diagonal', lobpcg_sketch_tol=.6, lobpcg_max_rank=1024):
         """directions with S y = mu G y, mu < tol (G: diagonal DK if None, else a sparse SPD matrix); returns
         G-orthonormal Q (or None). More than max_frac of the space: warning; more than fail_frac: error.
         G = D (Gaussian metric) is invariant to rescaling the strings; G = T^T T removes exactly the Euclidean
         negative/near-null eigenvectors of S in the raw string basis, i.e. the dense path's subspace."""
         nK = len(DK)
         Gm = scipy.sparse.diags(DK) if G is None else G
-        nev = min(nev0, nK)
-        nmax = min(max(nev, int(fail_frac*nK) + 1), nK)
-        rng = numpy.random.default_rng(7)
-        while True:
-            if nK <= self.small_space:          # tiny spaces: the matrix-free operator applied to the identity
-                mu, Z = scipy.linalg.eigh(Sop(numpy.eye(nK)), Gm.toarray())
-            else:
-                # block method (LOBPCG): the negative directions come in exactly degenerate multiplets, which a
-                # single-vector Lanczos (ARPACK) can miss; preconditioner D^-1
-                nblk = min(nev + 4, nK // 3)
-                op = scipy.sparse.linalg.LinearOperator((nK, nK), matvec=lambda v: Sop(v.reshape(nK, -1)).ravel(),
-                                                        matmat=Sop, dtype=float)
-                pre = scipy.sparse.linalg.LinearOperator((nK, nK), matvec=lambda v: v.ravel()/DK,
-                                                         matmat=lambda V: V/DK[:, None], dtype=float)
-                with warnings.catch_warnings():
-                    warnings.simplefilter('ignore')
-                    mu, Z = scipy.sparse.linalg.lobpcg(op, rng.standard_normal((nK, nblk)), B=Gm, M=pre,
-                                                       largest=False, tol=1e-10, maxiter=2000)
-                order = numpy.argsort(mu); mu, Z = mu[order], Z[:, order]
-                res = numpy.linalg.norm(Sop(Z) - (Gm @ Z)*mu, axis=0)
-                if res[mu < tol].max(initial=0) > 1e-6:
-                    raise IndefiniteMetricError("the search for negative directions of S did not converge")
-            bad = mu < tol
-            if nK <= self.small_space or bad.sum() <= len(mu) - 4 or nev >= nmax:
-                break
-            nev = min(2*nev, nmax)
+        if not isinstance(nev0, (int, numpy.integer)) or nev0 < 1:
+            raise ValueError("deflate_nev must be a positive integer")
+        if lobpcg_precond not in ('diagonal', 'spectral', 'adaptive'):
+            raise ValueError("lobpcg_precond must be 'diagonal', 'spectral' or 'adaptive'")
+        if not isinstance(lobpcg_max_rank, (int, numpy.integer)) or lobpcg_max_rank < 1:
+            raise ValueError("lobpcg_max_rank must be a positive integer")
+        if not 0 < lobpcg_sketch_tol < 1:
+            raise ValueError("lobpcg_sketch_tol must be between zero and one")
+        self.lobpcg_info = dict(width=0, estimate=0, tail=[], blocks=[])
+        if nK <= self.small_space:
+            mu, Z = scipy.linalg.eigh(Sop(numpy.eye(nK)), Gm.toarray())
+        else:
+            nev = min(nev0, nK)
+            nmax = min(max(nev, int(fail_frac*nK) + 1), nK)
+            pinv = lambda r: r/DK[:, None]
+            if lobpcg_precond != 'diagonal':
+                adaptive = lobpcg_precond == 'adaptive'
+                limit = lobpcg_max_rank if adaptive else min(6*self.L, lobpcg_max_rank)
+                pinv, info = screening_pinv(Sop, DK, Gm, tol, limit, lobpcg_sketch_tol if adaptive else None)
+                self.lobpcg_info.update(info)
+                if info['width']:
+                    # Reserve four guards plus two extra slots for missed modes.
+                    # Keep the heuristic below SciPy's dense fallback threshold.
+                    suggested = min(max(self.L-4, info['estimate']+2), nK//5-4)
+                    nev = min(nmax, max(nev, suggested))
+                self.log(f"  LOBPCG sketch: width {info['width']}, estimated negative count {info['estimate']}")
+            mu, Z = self._metric_search(DK, Sop, Gm, tol, nev, nmax, pinv)
+        bad = mu < tol
         nbad = int(bad.sum())
         self.metric_min = float(mu.min())
         if nbad == 0:
@@ -416,7 +510,21 @@ class ProjectionGF:
     def poles_lanczos(self, sites=None, kmax=200, tol=1e-10, metric='iterative', **kw):
         """Lanczos poles and weights per source. metric='iterative' (default): generalized Lanczos with PCG, no
         dense S (keywords prune_tol, cg_tol, cg_maxit, deflate, deflate_tol, deflate_metric, max_bad_frac,
-        fail_bad_frac); metric='dense': Hermitian Lanczos after a dense eigendecomposition of S.
+        fail_bad_frac). deflate_nev sets the initial number of requested metric eigenpairs (default 6).
+        The block grows to cover negative multiplets. Unconverged searches restart up to twice with
+        wider blocks, keeping the same tolerances.
+        lobpcg_precond='spectral' builds a regularized inverse from 6L sketch vectors. 'adaptive'
+        grows in blocks of 32 until the estimated remaining scaled correction norm falls below
+        lobpcg_sketch_tol (default 0.6). Both cap width at lobpcg_max_rank (1024), can increase
+        the initial deflate_nev, and record width, estimated count, tail estimates and search
+        blocks in lobpcg_info. The default 'diagonal' skips sketching. The screening cutoff
+        deflate_tol is independent of the sketch tolerance.
+        pcg_precond='diagonal' uses the Gaussian diagonal. 'adaptive' adds a fixed spectral correction
+        shared by all sources and steps. Two pilot solves target cg_tol within 16 iterations, growing
+        the sketch up to pcg_max_rank (default 1024). Setup uses O(len(DK) * sketch width) memory.
+        pcg_info records width, retained rank and pilot residuals. For adaptive solves max_relres
+        records the largest recomputed relative residual. cg_maxit governs actual solves.
+        metric='dense' diagonalizes S before Hermitian Lanczos.
         metric='cholesky': factor positive definite S = L L^T and apply L^-1 M L^-T,
         keeping M matrix-free. The dense metric requires O(m^6) storage."""
         if metric == 'dense':
@@ -429,7 +537,13 @@ class ProjectionGF:
 
     def _poles_glanczos(self, sites=None, kmax=200, tol=1e-10, prune_tol=1e-8, cg_tol=1e-10, cg_maxit=1000,
                         deflate=True, deflate_tol=1e-8, deflate_metric='raw', max_bad_frac=0.01,
-                        fail_bad_frac=0.25):
+                        fail_bad_frac=0.25, deflate_nev=6, pcg_precond='diagonal', pcg_max_rank=1024,
+                        lobpcg_precond='diagonal', lobpcg_sketch_tol=.6, lobpcg_max_rank=1024):
+        if pcg_precond not in ('diagonal', 'adaptive'):
+            raise ValueError("pcg_precond must be 'diagonal' or 'adaptive'")
+        if not isinstance(pcg_max_rank, (int, numpy.integer)) or pcg_max_rank < 1:
+            raise ValueError("pcg_max_rank must be a positive integer")
+        self.pcg_info = dict(width=0, rank=0, residuals=[])
         t0 = time.time()
         keep, DK, Sop0, Mop0 = self._iterative_space(prune_tol)
         if deflate_metric == 'gaussian':
@@ -438,13 +552,14 @@ class ProjectionGF:
             G = (self._TK.T @ self._TK).tocsr()
         else:
             raise ValueError("deflate_metric: 'gaussian' or 'raw'")
-        Q = self._deflation(DK, Sop0, deflate_tol, G=G, max_frac=max_bad_frac, fail_frac=fail_bad_frac,
-                            deflate=deflate)
+        Q = self._deflation(DK, Sop0, deflate_tol, G=G, nev0=deflate_nev, max_frac=max_bad_frac,
+                            fail_frac=fail_bad_frac, deflate=deflate, lobpcg_precond=lobpcg_precond,
+                            lobpcg_sketch_tol=lobpcg_sketch_tol, lobpcg_max_rank=lobpcg_max_rank)
         self.dropped = 0 if Q is None else Q.shape[1]
         if Q is None:
             Sop, Mop = Sop0, Mop0
             Pinv = lambda R: R/DK[:, None]
-            proj = lambda Y: Y
+            proj = projT = lambda Y: Y
         else:
             DQ = DK[:, None]*Q if G is None else G @ Q
             proj = lambda Y: Y - Q @ (DQ.T @ Y)            # G-orthogonal projector onto the complement of Q
@@ -452,6 +567,11 @@ class ProjectionGF:
             Sop = lambda Y: projT(Sop0(proj(Y)))
             Mop = lambda Y: projT(Mop0(proj(Y)))
             Pinv = lambda R: proj(projT(R)/DK[:, None])
+        if pcg_precond == 'adaptive' and kmax > 1:
+            Pinv, self.pcg_info = adaptive_pinv(Sop, Pinv, proj, projT, DK, Q, self._pcg, cg_tol, pcg_max_rank)
+            self.pcg_info['max_relres'] = 0.
+            self.log(f"  adaptive PCG: width {self.pcg_info['width']}, rank {self.pcg_info['rank']}, "
+                     f"best pilot residual {min(self.pcg_info['residuals']):.2e}")
         src = numpy.array(self._sources(sites)).T[keep]         # rank-1 strings are unchanged by T
         V0 = proj(src)
         SV0 = Sop(V0)
@@ -482,6 +602,11 @@ class ProjectionGF:
             if k == kmax - 1:
                 break
             R, its, relres = self._pcg(Sop, Pinv, W, cg_tol, cg_maxit, DK)
+            if pcg_precond == 'adaptive':
+                # The recurrent residual can drift in ill-conditioned solves.
+                norm = numpy.linalg.norm(W, axis=0)
+                relres = numpy.linalg.norm(Sop(R) - W, axis=0)/numpy.where(norm > 0, norm, 1.)
+                self.pcg_info['max_relres'] = max(self.pcg_info['max_relres'], float(relres.max()))
             self.cg_iters.append(its)
             still = []
             for c, s in enumerate(active):
@@ -580,7 +705,23 @@ class ProjectionGF:
         return numpy.mean([-numpy.sum(wt[None, :]/(z[:, None] - e[None, :]), axis=1).imag/numpy.pi
                            for e, wt in poles], axis=0)
 
-    def kernel(self, w, eta=0.1, method='dense', sites=None, **kw):
-        """local (site-averaged, spin-up) spectral function on frequencies w with broadening eta."""
-        poles = self.poles_dense(sites) if method == 'dense' else self.poles_lanczos(sites, **kw)
+    def kernel(self, w, eta=0.1, method='auto', sites=None, **kw):
+        """Local (site-averaged, spin-up) spectral function at frequencies w with broadening eta.
+
+        By default, use full diagonalization through 10 spatial orbitals. Above 10,
+        use iterative Lanczos with adaptive LOBPCG and PCG unless overridden in kw.
+        Explicit 'dense' and 'lanczos' select poles_dense and poles_lanczos with
+        their own defaults. Lanczos keywords apply only when Lanczos is selected.
+        """
+        if method == 'auto':
+            method = 'dense' if self.L <= 10 else 'lanczos'
+            if method == 'lanczos' and kw.get('metric', 'iterative') == 'iterative':
+                kw.setdefault('lobpcg_precond', 'adaptive')
+                kw.setdefault('pcg_precond', 'adaptive')
+        if method == 'dense':
+            poles = self.poles_dense(sites)
+        elif method == 'lanczos':
+            poles = self.poles_lanczos(sites, **kw)
+        else:
+            raise ValueError("method must be 'auto', 'dense', or 'lanczos'")
         return self.spectral(poles, w, eta)

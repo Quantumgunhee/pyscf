@@ -29,9 +29,10 @@ if __name__ == '__main__':
     print(f'THC rank = {X.shape[1]}, grand potential = {omega:.10f}')
     print(f'Impurity occupancy = {occupancy:.8f}, double occupancy = {docc:.8f}')
 
-    # Optional spectral calculation. ProjectionGF builds the full 2-RDM and
-    # dense interaction tensor even when only the impurity spectrum is requested.
+    # ProjectionGF uses the full 2-RDM and retains the THC interaction factors.
+    # The default uses full diagonalization here. Above 10 sites it switches
+    # to iterative Lanczos with adaptive LOBPCG and PCG preconditioners.
     frequencies = np.linspace(-6.0, 6.0, 601)
     gf = ProjectionGF(cc)
-    spectrum = gf.kernel(frequencies, eta=0.1, method='dense', sites=[0])
+    spectrum = gf.kernel(frequencies, eta=0.1, sites=[0])
     print(f'Impurity spin-up spectral density at zero frequency = {spectrum[len(frequencies)//2]:.8f}')
