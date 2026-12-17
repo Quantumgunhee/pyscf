@@ -4,4 +4,5 @@ projection.ProjectionGF   Hermitian projection with cumulant-truncated FT-CCSD d
 eom.EOMGF                 Liouville-space EOM on the FT-CC thermal state (superfermion representation)
 """
 from pyscf.ftcc.greens.projection import ProjectionGF
+from pyscf.ftcc.greens.bath_krylov_projection import BathKrylovProjectionGF
 from pyscf.ftcc.greens.eom import EOMGF
